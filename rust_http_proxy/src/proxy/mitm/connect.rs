@@ -1,11 +1,6 @@
-use std::{io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{io, net::SocketAddr, time::Duration};
 
-use crate::{
-    METRICS,
-    address::host_addr,
-    config::ForwardBypassConfig,
-    traffic_shaping::{RateLimit, ShapedIo},
-};
+use crate::{METRICS, address::Address, config::ForwardBypassConfig};
 use {
     io_x::{CounterIO, TimeoutIO},
     prom_label::LabelImpl,
@@ -25,7 +20,7 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::proxy::connect::bypass_endpoint;
 use crate::proxy::handler::ProxyHandler;
-use crate::proxy::http::{get_client_ip, invalid_connect_target, text_response};
+use crate::proxy::http::{get_client_ip, text_response};
 use crate::proxy::labels::AccessLabel;
 use crate::proxy::padding::connect_established;
 use crate::proxy::parent_connect::open_parent_tunnel;
@@ -38,14 +33,10 @@ const MITM_PROTOCOL_PEEK_MAX: usize = 5;
 const MITM_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl ProxyHandler {
-    /// 代理CONNECT请求
-    /// HTTP/1.1 CONNECT
+    /// 处理 HTTP/1.1 或 HTTP/2 CONNECT 上的 TLS 流量。
     pub(crate) fn mitm_proxy(
-        &self, req: Request<Incoming>, client_socket_addr: SocketAddr, username: String, limit: Option<Arc<RateLimit>>,
+        &self, req: Request<Incoming>, client_socket_addr: SocketAddr, username: String, addr: Address,
     ) -> Result<Response<BoxBody<Bytes, io::Error>>, io::Error> {
-        let Some(addr) = host_addr(req.uri()) else {
-            return Ok(invalid_connect_target(req.uri()));
-        };
         let Some(mitm_authority) = self.config.mitm_authority.as_ref().cloned() else {
             return Ok(text_response(http::StatusCode::BAD_REQUEST, "MITM is not enabled"));
         };
@@ -87,7 +78,7 @@ impl ProxyHandler {
                 }
             };
 
-            let mut src_upgraded = ShapedIo::new(TokioIo::new(src_upgraded), limit);
+            let mut src_upgraded = TokioIo::new(src_upgraded);
             let peeked = match read_mitm_protocol_peek(&mut src_upgraded).await {
                 Ok(peeked) => peeked,
                 Err(e) => {

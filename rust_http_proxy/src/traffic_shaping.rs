@@ -88,9 +88,8 @@ impl Bucket {
         self.last_refill = now;
     }
 
-    fn refill_wait(&self) -> Duration {
-        let refill = (self.bps * REFILL_NS).max(BYTE);
-        Duration::from_nanos((refill - self.credit).div_ceil(self.bps) as u64)
+    fn refill_wait(&self, target: u128) -> Duration {
+        Duration::from_nanos((target - self.credit).div_ceil(self.bps) as u64)
     }
 }
 
@@ -121,7 +120,7 @@ impl RateLimit {
     }
 
     fn poll_transfer(
-        &self, direction: Direction, cx: &mut Context<'_>, timer: &mut Timer, len: usize,
+        &self, direction: Direction, cx: &mut Context<'_>, timer: &mut Timer, len: usize, batch_write: bool,
         transfer: impl FnOnce(&mut Context<'_>, usize) -> Poll<io::Result<usize>>,
     ) -> Poll<io::Result<usize>> {
         if len == 0 {
@@ -143,15 +142,28 @@ impl RateLimit {
         };
         let mut active = [total.as_mut(), directional.as_mut()];
         let mut allowed = len.min(MAX_CHUNK) as u128;
+        // Writing a single newly refilled byte can turn into a separate TLS record.
+        // Wait for a refill quantum of the slowest active bucket, or the whole short write.
+        let min_credit = if batch_write {
+            let min_bps = active.iter().flatten().map(|bucket| bucket.bps).min().unwrap_or(0);
+            allowed.min((min_bps * REFILL_NS / BYTE).max(1)) * BYTE
+        } else {
+            BYTE
+        };
         let mut wait = Duration::ZERO;
         for bucket in active.iter_mut().flatten() {
             bucket.refill(now);
             allowed = allowed.min(bucket.credit / BYTE);
-            if bucket.credit < BYTE {
-                wait = wait.max(bucket.refill_wait());
+            if bucket.credit < min_credit {
+                let target = if batch_write {
+                    min_credit
+                } else {
+                    (bucket.bps * REFILL_NS).max(BYTE)
+                };
+                wait = wait.max(bucket.refill_wait(target));
             }
         }
-        if allowed > 0 {
+        if wait.is_zero() {
             // Check and debit both budgets atomically. Only actual nonblocking I/O consumes credit.
             let transferred = ready!(transfer(cx, allowed as usize))?;
             for bucket in active.into_iter().flatten() {
@@ -173,15 +185,47 @@ impl RateLimit {
     }
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct SocketUserLimit(Arc<std::sync::OnceLock<Arc<RateLimit>>>);
+
+impl SocketUserLimit {
+    pub(crate) fn bind_first(&self, limit: Arc<RateLimit>) {
+        self.0.get_or_init(|| limit);
+    }
+}
+
+enum IoLimit {
+    Fixed(Option<Arc<RateLimit>>),
+    SocketUser(SocketUserLimit),
+}
+
+impl IoLimit {
+    fn for_direction(&self, direction: Direction) -> Option<&RateLimit> {
+        match self {
+            Self::Fixed(limit) => limit.as_deref(),
+            Self::SocketUser(limit) => limit.0.get().map(Arc::as_ref),
+        }
+        .filter(|limit| limit.applies(direction))
+    }
+}
+
 pub(crate) struct ShapedIo<T> {
     inner: T,
-    limit: Option<Arc<RateLimit>>,
+    limit: IoLimit,
     read_timer: Timer,
     write_timer: Timer,
 }
 
 impl<T> ShapedIo<T> {
     pub(crate) fn new(inner: T, limit: Option<Arc<RateLimit>>) -> Self {
+        Self::with_limit(inner, IoLimit::Fixed(limit))
+    }
+
+    pub(crate) fn with_socket_user_limit(inner: T, limit: Option<SocketUserLimit>) -> Self {
+        Self::with_limit(inner, limit.map_or(IoLimit::Fixed(None), IoLimit::SocketUser))
+    }
+
+    fn with_limit(inner: T, limit: IoLimit) -> Self {
         Self {
             inner,
             limit,
@@ -194,11 +238,11 @@ impl<T> ShapedIo<T> {
 impl<T: AsyncRead + Unpin> AsyncRead for ShapedIo<T> {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        let Some(limit) = this.limit.as_deref().filter(|limit| limit.applies(Direction::Upload)) else {
+        let Some(limit) = this.limit.for_direction(Direction::Upload) else {
             return Pin::new(&mut this.inner).poll_read(cx, buf);
         };
         limit
-            .poll_transfer(Direction::Upload, cx, &mut this.read_timer, buf.remaining(), |cx, allowed| {
+            .poll_transfer(Direction::Upload, cx, &mut this.read_timer, buf.remaining(), false, |cx, allowed| {
                 let mut window = ReadBuf::new(buf.initialize_unfilled_to(allowed));
                 ready!(Pin::new(&mut this.inner).poll_read(cx, &mut window))?;
                 let read = window.filled().len();
@@ -212,30 +256,22 @@ impl<T: AsyncRead + Unpin> AsyncRead for ShapedIo<T> {
 impl<T: AsyncWrite + Unpin> AsyncWrite for ShapedIo<T> {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        let Some(limit) = this.limit.as_deref().filter(|limit| limit.applies(Direction::Download)) else {
+        let Some(limit) = this.limit.for_direction(Direction::Download) else {
             return Pin::new(&mut this.inner).poll_write(cx, buf);
         };
-        limit.poll_transfer(Direction::Download, cx, &mut this.write_timer, buf.len(), |cx, allowed| {
+        limit.poll_transfer(Direction::Download, cx, &mut this.write_timer, buf.len(), true, |cx, allowed| {
             Pin::new(&mut this.inner).poll_write(cx, &buf[..allowed])
         })
     }
 
     fn is_write_vectored(&self) -> bool {
-        !self
-            .limit
-            .as_deref()
-            .is_some_and(|limit| limit.applies(Direction::Download))
-            && self.inner.is_write_vectored()
+        self.limit.for_direction(Direction::Download).is_none() && self.inner.is_write_vectored()
     }
 
     fn poll_write_vectored(
         self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        if !self
-            .limit
-            .as_deref()
-            .is_some_and(|limit| limit.applies(Direction::Download))
-        {
+        if self.limit.for_direction(Direction::Download).is_none() {
             Pin::new(&mut self.get_mut().inner).poll_write_vectored(cx, bufs)
         } else {
             self.poll_write(cx, bufs.iter().find(|buf| !buf.is_empty()).map_or(&[], |buf| &**buf))
@@ -306,10 +342,14 @@ where
                 Err(trailers) => return Poll::Ready(Some(Ok(trailers))),
             }
         }
-        let len =
-            ready!(limit.poll_transfer(this.direction, cx, &mut this.timer, this.pending.len(), |_, allowed| {
-                Poll::Ready(Ok(allowed))
-            }))?;
+        let len = ready!(limit.poll_transfer(
+            this.direction,
+            cx,
+            &mut this.timer,
+            this.pending.len(),
+            false,
+            |_, allowed| { Poll::Ready(Ok(allowed)) }
+        ))?;
         Poll::Ready(Some(Ok(Frame::data(this.pending.split_to(len)))))
     }
 
@@ -360,6 +400,34 @@ mod tests {
         assert_eq!(write.await.unwrap(), 12_500);
         assert_eq!(receiver.read(&mut data).await.unwrap(), 12_500);
         assert!(data[..12_500].iter().all(|&byte| byte == 9));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn download_writes_batch_refilled_credit_without_holding_small_writes() {
+        let limit = Arc::new(RateLimit::new(RateSpec {
+            total: NonZeroU64::new(8_000_000),
+            download: NonZeroU64::new(20_000_000),
+            ..RateSpec::default()
+        }));
+        let (inner, mut client) = duplex(16_000);
+        let mut io = ShapedIo::new(inner, Some(limit));
+        let payload = vec![7; 16_000];
+        let mut received = vec![0; 16_000];
+        assert_eq!(io.write(&payload).await.unwrap(), 10_000);
+        assert_eq!(client.read(&mut received).await.unwrap(), 10_000);
+
+        let mut write = std::pin::pin!(io.write(&payload));
+        tokio::time::advance(Duration::from_micros(1)).await;
+        assert!(poll!(&mut write).is_pending(), "refilling one byte must not trigger a new write");
+        assert!(poll!(std::pin::pin!(client.read(&mut received))).is_pending());
+        tokio::time::advance(Duration::from_micros(4_999)).await;
+        assert_eq!(write.await.unwrap(), 5_000, "batch must fit the slower shared bucket");
+        assert_eq!(client.read(&mut received).await.unwrap(), 5_000);
+
+        tokio::time::advance(Duration::from_micros(3)).await;
+        assert!(matches!(poll!(std::pin::pin!(io.write(b"end"))), Poll::Ready(Ok(3))));
+        assert_eq!(client.read(&mut received).await.unwrap(), 3);
+        assert_eq!(&received[..3], b"end");
     }
 
     #[tokio::test(start_paused = true)]

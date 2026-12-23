@@ -16,8 +16,8 @@ use tokio_rustls::{
 
 use crate::DynError;
 use crate::e2e_test_support::{
-    assert_ok, read_http_head, remove_temp_dir, reserve_dual_stack_port, start_proxy, unique_temp_dir,
-    write_test_tls_cert,
+    assert_ok, assert_switching_protocols, read_http_head, read_response, read_ws_frame_payload, remove_temp_dir,
+    reserve_dual_stack_port, start_proxy, unique_temp_dir, write_masked_text_frame, write_test_tls_cert,
 };
 
 const TRANSFER_BYTES: usize = 1_250_000;
@@ -127,27 +127,236 @@ async fn user_download_only_shapes_http_response_but_not_request_body() -> Resul
 }
 
 #[tokio::test]
-async fn ip_rules_preserve_https_listener_and_axum_connect_info() -> Result<(), DynError> {
-    let tmp = unique_temp_dir("rust_http_proxy_shaped_tls")?;
-    let cert = write_test_tls_cert(&tmp)?;
-    let proxy = start_proxy(vec![
-        "--over-tls".into(),
-        "--cert".into(),
-        cert.cert_path.to_string_lossy().into(),
-        "--key".into(),
-        cert.key_path.to_string_lossy().into(),
-        "--client-ip-rate-limit=127.0.0.1=20000000".into(),
-    ])
+async fn http2_connect_first_account_limit_shapes_the_shared_socket() -> Result<(), DynError> {
+    use http_body_util::Empty;
+    use hyper::{Request, body::Bytes, client::conn::http2};
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+
+    let (proxy, tls, tmp) = start_tls_proxy(
+        vec![
+            "--users=alice:fixture".into(),
+            "--users=bob:fixture".into(),
+            "--users=carol:fixture".into(),
+            "--proxy-user-rate-limit=alice=download:8000".into(),
+            "--proxy-user-rate-limit=carol=download:80".into(),
+        ],
+        b"h2",
+    )
     .await?;
-    timeout(DEADLINE, async {
-        let mut roots = RootCertStore::empty();
-        roots.add(CertificateDer::from_pem_file(&cert.cert_path)?)?;
-        let config = ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        let connector = TlsConnector::from(Arc::new(config));
-        let io = TcpStream::connect((Ipv4Addr::LOCALHOST, proxy.port)).await?;
-        let mut tls = connector.connect(ServerName::try_from("localhost")?, io).await?;
+    let (mut sender, connection) = http2::handshake(TokioExecutor::new(), TokioIo::new(tls)).await?;
+    let driver = tokio::spawn(connection);
+    let result = timeout(DEADLINE, async {
+        let mut tunnels = Vec::new();
+        for (user, password) in [
+            ("carol", "wrong"),
+            ("bob", "fixture"),
+            ("alice", "fixture"),
+            ("carol", "fixture"),
+        ] {
+            let origin = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+            let request = Request::builder()
+                .method(http::Method::CONNECT)
+                .version(http::Version::HTTP_2)
+                .uri(
+                    http::Uri::builder()
+                        .authority(origin.local_addr()?.to_string())
+                        .build()?,
+                )
+                .header(
+                    http::header::PROXY_AUTHORIZATION,
+                    format!("Basic {}", STANDARD.encode(format!("{user}:{password}"))),
+                )
+                .body(Empty::<Bytes>::new())?;
+            let response = sender.send_request(request).await?;
+            assert_eq!(response.version(), http::Version::HTTP_2);
+            if password == "wrong" {
+                assert_eq!(response.status(), http::StatusCode::PROXY_AUTHENTICATION_REQUIRED);
+                continue;
+            }
+            assert_eq!(response.status(), http::StatusCode::OK);
+            let tunnel = TokioIo::new(hyper::upgrade::on(response).await?);
+            tunnels.push((tunnel, origin.accept().await?.0));
+        }
+        let [(mut bob, mut bob_origin), _alice, (mut carol, mut carol_origin)] = tunnels
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("opened three tunnels"));
+
+        // Bob's unlimited stream was established first, but Alice's rule limits it too.
+        let start = Instant::now();
+        bob_origin.write_all(&[9; 1024]).await?;
+        let mut bob_bytes = [0; 1024];
+        bob.read_exact(&mut bob_bytes).await?;
+        assert_eq!(bob_bytes, [9; 1024]);
+        assert!(start.elapsed() >= EXPECTED_MIN, "an existing HTTP/2 stream bypassed the socket limit");
+
+        // Carol must use Alice's earlier socket limit, not overwrite it or be limited twice.
+        carol_origin.write_all(&[7; 400]).await?;
+        let mut carol_bytes = [0; 400];
+        timeout(Duration::from_secs(3), carol.read_exact(&mut carol_bytes)).await??;
+        assert_eq!(carol_bytes, [7; 400]);
+        Ok::<_, DynError>(())
+    })
+    .await;
+    driver.abort();
+    let _ = driver.await;
+    result??;
+    proxy.shutdown().await?;
+    remove_temp_dir(tmp)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn https_connect_user_upload_includes_outer_tls_records() -> Result<(), DynError> {
+    let (proxy, mut tls, tmp) = start_tls_proxy(
+        vec![
+            "--users=alice:fixture".into(),
+            "--proxy-user-rate-limit=alice=upload:1600".into(),
+        ],
+        b"http/1.1",
+    )
+    .await?;
+    timeout(DEADLINE, async move {
+        let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let target = upstream.local_addr()?;
+        let auth = STANDARD.encode("alice:fixture");
+        tls.write_all(
+            format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nProxy-Authorization: Basic {auth}\r\n\r\n")
+                .as_bytes(),
+        )
+        .await?;
+        assert_ok(&read_http_head(&mut tls).await?)?;
+        let (mut upstream, _) = upstream.accept().await?;
+
+        // 64 tunnel bytes would take ~0.32s at 200 B/s. In sixteen TLS records
+        // they occupy at least 416 TCP payload bytes and take about two seconds.
+        let start = Instant::now();
+        for _ in 0..16 {
+            tls.write_all(b"data").await?;
+            tls.flush().await?;
+        }
+        let mut received = [0; 64];
+        upstream.read_exact(&mut received).await?;
+        assert_eq!(received.as_slice(), b"data".repeat(16));
+        assert!(
+            start.elapsed() >= Duration::from_millis(1750),
+            "only tunnel plaintext was limited: {:?}",
+            start.elapsed()
+        );
+        Ok::<_, DynError>(())
+    })
+    .await??;
+    proxy.shutdown().await?;
+    remove_temp_dir(tmp)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn https_forward_websocket_limits_the_101_and_outer_tls_records() -> Result<(), DynError> {
+    let (proxy, mut tls, tmp) = start_tls_proxy(
+        vec![
+            "--users=alice:fixture".into(),
+            "--proxy-user-rate-limit=alice=upload:1600,download:8000".into(),
+        ],
+        b"http/1.1",
+    )
+    .await?;
+    let origin = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let target = origin.local_addr()?;
+    timeout(DEADLINE, async move {
+        let upstream = async {
+            let (mut io, _) = origin.accept().await?;
+            let head = read_http_head(&mut io).await?;
+            assert!(head.starts_with("GET /ws HTTP/1.1"), "{head}");
+            io.write_all(
+                format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nX-Padding: {}\r\n\r\n",
+                    "x".repeat(1024)
+                )
+                .as_bytes(),
+            )
+            .await?;
+            for _ in 0..16 {
+                assert_eq!(read_ws_frame_payload(&mut io).await?, b"data");
+            }
+            io.write_all(b"\x81\x02ok").await?;
+            Ok::<_, DynError>(())
+        };
+        let client = async {
+            let auth = STANDARD.encode("alice:fixture");
+            let start = Instant::now();
+            tls.write_all(
+                format!("GET http://{target}/ws HTTP/1.1\r\nHost: {target}\r\nProxy-Authorization: Basic {auth}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").as_bytes(),
+            )
+            .await?;
+            assert_switching_protocols(&read_http_head(&mut tls).await?)?;
+            assert!(start.elapsed() >= EXPECTED_MIN, "the 101 bypassed the download limit");
+
+            // 16 ten-byte frames take ~0.8s at 200 B/s without TLS, but ~2.56s
+            // when each is sent in its own TLS record (at least 22 bytes of overhead each).
+            let start = Instant::now();
+            for _ in 0..16 {
+                write_masked_text_frame(&mut tls, b"data").await?;
+                tls.flush().await?;
+            }
+            assert_eq!(read_ws_frame_payload(&mut tls).await?, b"ok");
+            assert!(start.elapsed() >= Duration::from_secs(2), "outer TLS bytes bypassed the upload limit");
+            Ok::<_, DynError>(())
+        };
+        tokio::try_join!(upstream, client)?;
+        Ok::<_, DynError>(())
+    })
+    .await??;
+    proxy.shutdown().await?;
+    remove_temp_dir(tmp)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn https_forward_websocket_rejection_does_not_bind_the_socket() -> Result<(), DynError> {
+    let (proxy, mut tls, tmp) = start_tls_proxy(
+        vec![
+            "--users=alice:fixture".into(),
+            "--proxy-user-rate-limit=alice=download:80".into(),
+        ],
+        b"http/1.1",
+    )
+    .await?;
+    let origin = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let target = origin.local_addr()?;
+    timeout(DEADLINE, async move {
+        let upstream = async {
+            let (mut io, _) = origin.accept().await?;
+            read_http_head(&mut io).await?;
+            io.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+        };
+        let client = async {
+            let auth = STANDARD.encode("alice:fixture");
+            tls.write_all(
+                format!("GET http://{target}/ws HTTP/1.1\r\nHost: {target}\r\nProxy-Authorization: Basic {auth}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").as_bytes(),
+            )
+            .await?;
+            // At 10 B/s, even the error response could not finish before the deadline if bound.
+            let (head, _) = read_response(&mut tls).await?;
+            assert_eq!(head.split_whitespace().nth(1), Some("500"), "{head}");
+            tls.write_all(b"GET /ip HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await?;
+            assert_ok(&read_http_head(&mut tls).await?)?;
+            Ok::<_, std::io::Error>(())
+        };
+        tokio::try_join!(upstream, client)
+    })
+    .await??;
+    proxy.shutdown().await?;
+    remove_temp_dir(tmp)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn ip_rules_preserve_https_listener_and_axum_connect_info() -> Result<(), DynError> {
+    let (proxy, mut tls, tmp) =
+        start_tls_proxy(vec!["--client-ip-rate-limit=127.0.0.1=20000000".into()], b"http/1.1").await?;
+    timeout(DEADLINE, async move {
         tls.write_all(b"GET /ip HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
             .await?;
         assert_ok(&read_http_head(&mut tls).await?)?;
@@ -160,6 +369,36 @@ async fn ip_rules_preserve_https_listener_and_axum_connect_info() -> Result<(), 
     proxy.shutdown().await?;
     remove_temp_dir(tmp)?;
     Ok(())
+}
+
+async fn start_tls_proxy(
+    args: Vec<String>, alpn: &[u8],
+) -> Result<
+    (crate::e2e_test_support::RunningProxy, tokio_rustls::client::TlsStream<TcpStream>, std::path::PathBuf),
+    DynError,
+> {
+    let tmp = unique_temp_dir("rust_http_proxy_shaped_tls")?;
+    let cert = write_test_tls_cert(&tmp)?;
+    let mut proxy_args = vec![
+        "--over-tls".into(),
+        "--cert".into(),
+        cert.cert_path.to_string_lossy().into(),
+        "--key".into(),
+        cert.key_path.to_string_lossy().into(),
+    ];
+    proxy_args.extend(args);
+    let proxy = start_proxy(proxy_args).await?;
+    let mut roots = RootCertStore::empty();
+    roots.add(CertificateDer::from_pem_file(&cert.cert_path)?)?;
+    let mut config = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![alpn.to_vec()];
+    let connector = TlsConnector::from(Arc::new(config));
+    let tcp = TcpStream::connect((Ipv4Addr::LOCALHOST, proxy.port)).await?;
+    let tls = timeout(DEADLINE, connector.connect(ServerName::try_from("localhost")?, tcp)).await??;
+    assert_eq!(tls.get_ref().1.alpn_protocol(), Some(alpn));
+    Ok((proxy, tls, tmp))
 }
 
 async fn transfer(proxy: SocketAddr, user: &str, mode: Transfer, len: usize) -> Result<(), DynError> {

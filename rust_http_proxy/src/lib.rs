@@ -128,7 +128,7 @@ async fn create_future(
         ca_cert_pem,
     });
     let interceptor = ProxyInterceptor(proxy_handler);
-    if !config.client_ip_limits.is_empty() {
+    if !config.client_ip_limits.is_empty() || !config.proxy_user_limits.is_empty() {
         return shaped_listener::serve(port, router, interceptor, &config, shutdown_rx).await;
     }
     let server = axum_bootstrap::new_server(port, router, shutdown_rx);

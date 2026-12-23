@@ -28,13 +28,17 @@ use tokio_rustls::{
 };
 use tower::ServiceExt;
 
-use crate::{IDLE_TIMEOUT, ProxyInterceptor, config::Config, traffic_shaping::ShapedIo};
+use crate::{
+    IDLE_TIMEOUT, ProxyInterceptor,
+    config::Config,
+    traffic_shaping::{ShapedIo, SocketUserLimit},
+};
 
 const CERT_REFRESH: Duration = Duration::from_secs(24 * 60 * 60);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
-// axum-bootstrap does not expose the accepted TCP stream. Only instances with IP rules use this
-// listener, which wraps the connection before TLS or HTTP so upgrades keep the same limiter.
+// axum-bootstrap does not expose the accepted TCP stream. Wrap it before TLS so,
+// once bound by CONNECT or a forward WebSocket upgrade, the account limiter applies to the whole socket.
 pub(crate) async fn serve(
     port: u16, router: Router, interceptor: ProxyInterceptor, config: &Config, mut shutdown: Receiver<()>,
 ) -> io::Result<()> {
@@ -43,7 +47,8 @@ pub(crate) async fn serve(
     let listener = bind(addr)?;
     let mut reload = interval_at(Instant::now() + CERT_REFRESH, CERT_REFRESH);
     let graceful = GracefulShutdown::new();
-    info!("listening on {addr}, use_tls: {}, client IP shaping enabled", config.over_tls);
+    let user_shaping = !config.proxy_user_limits.is_empty();
+    info!("listening on {addr}, use_tls: {}, TCP traffic shaping enabled", config.over_tls);
     loop {
         let (stream, peer) = tokio::select! {
             _ = shutdown.recv() => break,
@@ -62,7 +67,9 @@ pub(crate) async fn serve(
                 Err(err) => { warn!("accept error on {addr}: {err}"); continue; }
             },
         };
-        let io = ShapedIo::new(stream, config.client_ip_limits.get(&peer.ip().to_canonical()).cloned());
+        let ip_limit = config.client_ip_limits.get(&peer.ip().to_canonical()).cloned();
+        let user_limit = user_shaping.then(SocketUserLimit::default);
+        let io = ShapedIo::with_socket_user_limit(ShapedIo::new(stream, ip_limit), user_limit.clone());
         let tls = tls.clone();
         let router = router.clone();
         let interceptor = interceptor.clone();
@@ -76,12 +83,12 @@ pub(crate) async fn serve(
                     _ = connection_shutdown.recv() => return,
                 };
                 match result {
-                    Ok(Ok(stream)) => serve_connection(stream, router, interceptor, peer, watcher).await,
+                    Ok(Ok(stream)) => serve_connection(stream, router, interceptor, peer, watcher, user_limit).await,
                     Ok(Err(err)) => debug!("TLS handshake failed from {peer}: {err}"),
                     Err(_) => debug!("TLS handshake timed out from {peer}"),
                 }
             } else {
-                serve_connection(io, router, interceptor, peer, watcher).await;
+                serve_connection(io, router, interceptor, peer, watcher, user_limit).await;
             }
         });
     }
@@ -126,9 +133,14 @@ fn tls_acceptor(config: &Config) -> io::Result<TlsAcceptor> {
 
 async fn serve_connection(
     io: impl AsyncRead + AsyncWrite + Send + 'static, router: Router, interceptor: ProxyInterceptor, peer: SocketAddr,
-    watcher: Watcher,
+    watcher: Watcher, user_limit: Option<SocketUserLimit>,
 ) {
-    let service = service_fn(move |request: http::Request<Incoming>| {
+    let service = service_fn(move |mut request: http::Request<Incoming>| {
+        if let Some(limit) = &user_limit
+            && (request.method() == http::Method::CONNECT || request.headers().contains_key(http::header::UPGRADE))
+        {
+            request.extensions_mut().insert(limit.clone());
+        }
         let interceptor = interceptor.clone();
         let router = router.clone();
         async move {
