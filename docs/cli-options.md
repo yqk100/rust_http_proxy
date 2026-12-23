@@ -4,6 +4,34 @@
 
 使用 `--forward-bypass-url` 时，发往父代理的请求会移除客户端的 `Proxy-Authorization`，只使用该父代理 URL 配置的凭据；未配置父代理凭据时不发送此头。
 
+## 按客户端 IP 或代理用户名限速
+
+使用 `--client-ip-rate-limit IP=LIMIT` 或 `--proxy-user-rate-limit USER=LIMIT`。`LIMIT` 支持两种写法，速率均为正整数，单位是 **bit/s**：
+
+| `LIMIT` 写法 | 含义 |
+| --- | --- |
+| `20000000` 或 `total:20000000` | 上行 + 下行合计 20 Mbit/s。原有纯数字写法不变。 |
+| `upload:5000000` | 仅上行（客户端 → 代理）限 5 Mbit/s。 |
+| `download:20000000` | 仅下行（代理 → 客户端）限 20 Mbit/s。 |
+| `upload:5000000,download:20000000` | 上行、下行分别限 5 和 20 Mbit/s，没有额外的合计上限。 |
+| `upload:5000000,download:20000000,total:22000000` | 上行最多 5、下行最多 20，且两者合计最多 22 Mbit/s。 |
+
+例如，只限制 `116.231.106.109` 的上行、以及账号 `alice` 的下行（`alice` 必须已通过 `--users` 配置）：
+
+```shell
+rust_http_proxy --client-ip-rate-limit 116.231.106.109=upload:5000000 \
+  --proxy-user-rate-limit alice=download:20000000
+```
+
+每个 IP 或用户名在相应选项中只能出现一次；多个方向用逗号写在同一条规则里，不要重复方向。可以重复传入选项来配置**不同** IP 或用户名。IPv6 地址可直接写，如 `2001:db8::1=download:20000000`。
+
+- 每条规则的配额在同一个代理实例的所有连接和监听端口间共享。没配置的方向没有单独上限，但若配置了 `total`，仍占用合计配额。同一笔流量若同时命中方向、合计、IP 或用户名限额，必须满足全部适用的限额；配额不会相加。
+- IP 规则匹配实际连接代理的 TCP 对端地址（IPv4 映射地址归一为 IPv4），不信任 `X-Forwarded-For`。它限制代理读写的 TCP 数据，包括 HTTP/TLS 头和应用数据，但不包含 IP/TCP 报文头和重传；操作系统的 TCP 缓冲可能短暂吸收突发上传。代理前若有改写来源地址的负载均衡、反代或 NAT，匹配的是代理实际看到的地址。
+- 用户名规则只作用于认证成功的正向代理流量：普通 HTTP 请求与响应数据体，以及 CONNECT（包括 MITM）和 WebSocket 升级后的双向数据。同一用户名换 IP 仍共用配额；反向代理、静态文件和管理接口的账号不受用户名规则控制。
+- 限速控制持续传输速率，每项配额允许约 10 毫秒额度的短时突发（最低 1 字节）。以 20 Mbit/s 为例，空闲后最多积攒 25,000 字节额度。
+
+## 参数列表
+
 `rust_http_proxy` 的全部命令行参数如下（`rust_http_proxy --help` 输出）：
 
 ```shell
@@ -20,6 +48,10 @@ Options:
   -p, --port <PORT>
           可以多次指定来实现多端口
            [default: 3128]
+      --client-ip-rate-limit <IP=LIMIT>
+          按 TCP 对端 IP 限速（bit/s）；LIMIT 为总速率 BPS，或 upload:BPS,download:BPS,total:BPS 的任意子集
+      --proxy-user-rate-limit <USER=LIMIT>
+          按已认证正向代理用户名限速（bit/s）；LIMIT 为总速率 BPS，或 upload:BPS,download:BPS,total:BPS 的任意子集
       --host <IP>
           指定监听 IP，例如 127.0.0.1、0.0.0.0、::1。未指定时默认监听 [::]
   -c, --cert <CERT>

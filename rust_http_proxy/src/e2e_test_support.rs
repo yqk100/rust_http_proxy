@@ -54,7 +54,7 @@ impl RunningProxy {
 pub(crate) async fn start_proxy(extra_args: Vec<String>) -> Result<RunningProxy, DynError> {
     // 端口在“探测空闲 → 代理绑定”之间可能被并行测试抢走；绑定失败时任务会立即结束，换端口重试。
     for _ in 0..5 {
-        let port = reserve_port(unused_dual_stack_port)?;
+        let port = reserve_dual_stack_port()?;
         let mitm_db_path = std::env::temp_dir().join(format!(
             "rust_http_proxy_e2e_mitm_{}_{}_{:x}.sqlite3",
             std::process::id(),
@@ -89,6 +89,10 @@ pub(crate) async fn start_proxy(extra_args: Vec<String>) -> Result<RunningProxy,
         });
     }
     Err(io::Error::new(ErrorKind::AddrInUse, "failed to bind test proxy after 5 attempts").into())
+}
+
+pub(crate) fn reserve_dual_stack_port() -> io::Result<u16> {
+    reserve_port(unused_dual_stack_port)
 }
 
 static RESERVED_PORTS: LazyLock<Mutex<HashSet<u16>>> = LazyLock::new(|| Mutex::new(HashSet::new()));

@@ -1,5 +1,6 @@
 use std::io;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Instant;
 
 use hyper::Response;
@@ -12,7 +13,10 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::pin;
 
-use crate::METRICS;
+use crate::{
+    METRICS,
+    traffic_shaping::{RateLimit, ShapedIo},
+};
 
 use super::connect::connect_with_preference;
 use super::labels::{AccessLabel, TunnelHandshakeLabel};
@@ -20,9 +24,9 @@ use super::labels::{AccessLabel, TunnelHandshakeLabel};
 /// WebSocket 双向数据转发 - 统一版本
 /// 支持可选的流量统计
 pub(crate) async fn tunnel_websocket_upgraded(
-    client: Upgraded, upstream: Upgraded, traffic_label: Option<AccessLabel>,
+    client: Upgraded, upstream: Upgraded, traffic_label: Option<AccessLabel>, limit: Option<Arc<RateLimit>>,
 ) -> io::Result<()> {
-    let mut client_io = TokioIo::new(client);
+    let mut client_io = ShapedIo::new(TokioIo::new(client), limit);
     let mut upstream_io = TokioIo::new(upstream);
 
     // 如果提供了流量标签，则使用 CounterIO 进行流量统计
@@ -75,13 +79,14 @@ fn socket_label(addr: SocketAddr) -> String {
 
 /// 上游返回 101 时才接管双向隧道。非 101 的响应怎么交给客户端，由各调用方自己决定。
 pub(crate) fn promote_websocket_upgrade<B>(
-    response: &mut Response<B>, client_upgrade: OnUpgrade, traffic_label: Option<AccessLabel>, scenario: &'static str,
+    response: &mut Response<B>, client_upgrade: OnUpgrade, traffic_label: Option<AccessLabel>,
+    limit: Option<Arc<RateLimit>>, scenario: &'static str,
 ) -> bool {
     if response.status() != http::StatusCode::SWITCHING_PROTOCOLS {
         return false;
     }
     let upstream_upgrade = hyper::upgrade::on(response);
-    spawn_websocket_tunnel(client_upgrade, upstream_upgrade, traffic_label, scenario);
+    spawn_websocket_tunnel(client_upgrade, upstream_upgrade, traffic_label, limit, scenario);
     true
 }
 
@@ -89,12 +94,14 @@ pub(crate) fn promote_websocket_upgrade<B>(
 /// 处理 upgrade future 的等待和双向数据转发
 pub(crate) fn spawn_websocket_tunnel(
     client_upgrade: hyper::upgrade::OnUpgrade, upstream_upgrade: hyper::upgrade::OnUpgrade,
-    traffic_label: Option<AccessLabel>, scenario: &'static str,
+    traffic_label: Option<AccessLabel>, limit: Option<Arc<RateLimit>>, scenario: &'static str,
 ) {
     tokio::spawn(async move {
         match (client_upgrade.await, upstream_upgrade.await) {
             (Ok(client_upgraded), Ok(upstream_upgraded)) => {
-                if let Err(e) = tunnel_websocket_upgraded(client_upgraded, upstream_upgraded, traffic_label).await {
+                if let Err(e) =
+                    tunnel_websocket_upgraded(client_upgraded, upstream_upgraded, traffic_label, limit).await
+                {
                     warn!("[{scenario}] WebSocket tunnel error: {e:?}");
                 }
             }

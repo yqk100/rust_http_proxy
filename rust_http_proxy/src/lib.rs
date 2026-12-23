@@ -41,9 +41,13 @@ mod reverse_proxy_client;
 mod reverse_proxy_e2e_tests;
 #[cfg(test)]
 mod security_regression_e2e_tests;
+mod shaped_listener;
 mod static_serve;
 #[cfg(test)]
 mod traffic_regression_e2e_tests;
+mod traffic_shaping;
+#[cfg(test)]
+mod traffic_shaping_e2e_tests;
 #[cfg(test)]
 mod websocket_e2e_tests;
 
@@ -107,10 +111,10 @@ impl ReqInterceptor for ProxyInterceptor {
     }
 }
 
-fn create_future(
+async fn create_future(
     port: u16, proxy_handler: Arc<ProxyHandler>, config: Arc<Config>, mitm_manager: Arc<MitmManager>,
     shutdown_rx: Receiver<()>,
-) -> impl Future<Output = Result<(), std::io::Error>> {
+) -> Result<(), std::io::Error> {
     let basic_auth = config.basic_auth.clone();
     let ca_cert_pem = config
         .mitm_authority
@@ -123,6 +127,10 @@ fn create_future(
         mitm_manager,
         ca_cert_pem,
     });
+    let interceptor = ProxyInterceptor(proxy_handler);
+    if !config.client_ip_limits.is_empty() {
+        return shaped_listener::serve(port, router, interceptor, &config, shutdown_rx).await;
+    }
     let server = axum_bootstrap::new_server(port, router, shutdown_rx);
     let server = if let Some(host) = config.host {
         server.with_listen_ip(host)
@@ -140,8 +148,8 @@ fn create_future(
             }),
             false => None,
         })
-        .with_interceptor(ProxyInterceptor(proxy_handler));
-    server.run()
+        .with_interceptor(interceptor);
+    server.run().await
 }
 
 #[allow(clippy::type_complexity)]

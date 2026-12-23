@@ -1,6 +1,11 @@
-use std::{io, net::SocketAddr, time::Duration};
+use std::{io, net::SocketAddr, sync::Arc, time::Duration};
 
-use crate::{METRICS, address::host_addr, config::ForwardBypassConfig};
+use crate::{
+    METRICS,
+    address::host_addr,
+    config::ForwardBypassConfig,
+    traffic_shaping::{RateLimit, ShapedIo},
+};
 use {
     io_x::{CounterIO, TimeoutIO},
     prom_label::LabelImpl,
@@ -36,7 +41,7 @@ impl ProxyHandler {
     /// 代理CONNECT请求
     /// HTTP/1.1 CONNECT
     pub(crate) fn mitm_proxy(
-        &self, req: Request<Incoming>, client_socket_addr: SocketAddr, username: String,
+        &self, req: Request<Incoming>, client_socket_addr: SocketAddr, username: String, limit: Option<Arc<RateLimit>>,
     ) -> Result<Response<BoxBody<Bytes, io::Error>>, io::Error> {
         let Some(addr) = host_addr(req.uri()) else {
             return Ok(invalid_connect_target(req.uri()));
@@ -82,7 +87,7 @@ impl ProxyHandler {
                 }
             };
 
-            let mut src_upgraded = TokioIo::new(src_upgraded);
+            let mut src_upgraded = ShapedIo::new(TokioIo::new(src_upgraded), limit);
             let peeked = match read_mitm_protocol_peek(&mut src_upgraded).await {
                 Ok(peeked) => peeked,
                 Err(e) => {

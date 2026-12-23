@@ -11,6 +11,7 @@ use crate::{
     location::{DEFAULT_HOST, LocationAuth, LocationConfig, Upstream},
     mitm_manager::MitmManager,
     reverse_proxy_client::ReverseProxyClient,
+    traffic_shaping::ShapedBody,
 };
 
 use axum::extract::Request;
@@ -73,7 +74,7 @@ impl From<InterceptResultAdapter> for InterceptResult<AppProxyError> {
 pub struct ProxyHandler {
     pub(super) config: Arc<Config>,
     pub(super) shutdown_tx: broadcast::Sender<()>,
-    pub(super) forward_proxy_client: ForwardProxyClient<Incoming>,
+    pub(super) forward_proxy_client: ForwardProxyClient<ShapedBody<Incoming>>,
     pub(super) mitm_proxy_client: ForwardProxyClient<BoxBody<Bytes, io::Error>>,
     pub(super) reverse_proxy_http2_client: ReverseProxyClient<BoxBody<Bytes, io::Error>>,
     pub(super) reverse_proxy_http1_client: ReverseProxyClient<BoxBody<Bytes, io::Error>>,
@@ -87,7 +88,7 @@ impl ProxyHandler {
     ) -> Result<Self, crate::DynError> {
         let reverse_http2_client = ReverseProxyClient::new();
         let reverse_http1_client = ReverseProxyClient::new();
-        let http1_client = ForwardProxyClient::<Incoming>::new();
+        let http1_client = ForwardProxyClient::<ShapedBody<Incoming>>::new();
         let mitm_client = ForwardProxyClient::<BoxBody<Bytes, io::Error>>::new();
 
         Ok(ProxyHandler {

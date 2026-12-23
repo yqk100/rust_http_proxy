@@ -105,7 +105,8 @@ pub(crate) async fn handle_websocket_upgrade_reverse(
         .send_request_uncached(upstream_req, connection_key, &traffic_label, ipv6_first)
         .await?;
 
-    let upgraded = promote_websocket_upgrade(&mut upstream_resp, client_upgrade_fut, Some(traffic_label), "reverse");
+    let upgraded =
+        promote_websocket_upgrade(&mut upstream_resp, client_upgrade_fut, Some(traffic_label), None, "reverse");
     if upgraded {
         info!("[reverse] WebSocket upgrade successful, status: {}", upstream_resp.status());
     } else {
