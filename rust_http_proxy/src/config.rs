@@ -6,12 +6,14 @@ use ipnetwork::IpNetwork;
 use log::{info, warn};
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 
 use crate::location::{LocationSpecs, parse_location_specs};
 use crate::mitm::{MitmAuthority, MitmStubSpecs, parse_mitm_stub_specs};
+use crate::traffic_shaping::{RateLimit, RateSpec};
 use crate::{DynError, IDLE_TIMEOUT};
 
 /// A HTTP proxy server based on Hyper and Rustls, which features TLS proxy and static file serving.
@@ -36,6 +38,18 @@ pub struct Param {
         help = "可以多次指定来实现多端口\n"
     )]
     port: Vec<u16>,
+    #[arg(
+        long,
+        value_name = "IP=LIMIT",
+        help = "按 TCP 对端 IP 限速（bit/s）；LIMIT 为总速率 BPS，或 upload:BPS,download:BPS,total:BPS 的任意子集"
+    )]
+    client_ip_rate_limit: Vec<String>,
+    #[arg(
+        long,
+        value_name = "USER=LIMIT",
+        help = "按已认证正向代理用户名限速（bit/s）；LIMIT 为总速率 BPS，或 upload:BPS,download:BPS,total:BPS 的任意子集"
+    )]
+    proxy_user_rate_limit: Vec<String>,
     #[arg(
         long,
         value_name = "IP",
@@ -186,6 +200,8 @@ pub(crate) struct Config {
     pub(crate) allow_cidrs: AllowCIRRS,
     pub(crate) over_tls: bool,
     pub(crate) port: Vec<u16>,
+    pub(crate) client_ip_limits: HashMap<IpAddr, Arc<RateLimit>>,
+    pub(crate) proxy_user_limits: HashMap<String, Arc<RateLimit>>,
     pub(crate) host: Option<IpAddr>,
     pub(crate) location_specs: LocationSpecs,
     pub(crate) forward_bypass: Option<ForwardBypassConfig>,
@@ -273,6 +289,18 @@ impl TryFrom<Param> for Config {
             })
             .transpose()?;
         let basic_auth = parse_basic_auth_users(param.users).map_err(|e| format!("--users: {e}"))?;
+        let client_ip_limits = parse_rate_limits(&param.client_ip_rate_limit, "--client-ip-rate-limit", |key| {
+            key.parse::<IpAddr>()
+                .map(|ip| ip.to_canonical())
+                .map_err(|_| "expected an IPv4 or IPv6 address")
+        })?;
+        let proxy_user_limits = parse_rate_limits(&param.proxy_user_rate_limit, "--proxy-user-rate-limit", |key| {
+            if basic_auth.values().any(|username| username == key) {
+                Ok(key.to_owned())
+            } else {
+                Err("username must be configured via --users")
+            }
+        })?;
         let mitm_basic_auth = if param.mitm_users.is_empty() {
             basic_auth.clone()
         } else {
@@ -338,6 +366,8 @@ impl TryFrom<Param> for Config {
             allow_cidrs: AllowCIRRS(allowed_networks),
             over_tls: param.over_tls,
             port: param.port,
+            client_ip_limits,
+            proxy_user_limits,
             host: param.host,
             location_specs,
             forward_bypass,
@@ -351,6 +381,49 @@ impl TryFrom<Param> for Config {
             mitm_stub_specs,
         })
     }
+}
+
+fn parse_rate_limits<K: Eq + std::hash::Hash>(
+    entries: &[String], flag: &str, parse_key: impl Fn(&str) -> Result<K, &'static str>,
+) -> Result<HashMap<K, Arc<RateLimit>>, DynError> {
+    let mut limits = HashMap::with_capacity(entries.len());
+    for entry in entries {
+        let (key, rate) = entry
+            .rsplit_once('=')
+            .ok_or_else(|| format!("{flag}: expected KEY=LIMIT"))?;
+        let key = parse_key(key).map_err(|error| format!("{flag}: {error}"))?;
+        let spec = parse_rate_spec(rate).map_err(|error| format!("{flag}: {error}"))?;
+        if limits.insert(key, Arc::new(RateLimit::new(spec))).is_some() {
+            return Err(format!("{flag}: duplicate rate limit for the same client").into());
+        }
+    }
+    Ok(limits)
+}
+
+fn parse_rate_spec(raw: &str) -> Result<RateSpec, &'static str> {
+    let parse_bps = |value: &str| {
+        value
+            .parse::<NonZeroU64>()
+            .map_err(|_| "BPS must be a positive integer")
+    };
+    let mut spec = RateSpec::default();
+    if !raw.contains(':') {
+        spec.total = Some(parse_bps(raw)?);
+        return Ok(spec);
+    }
+    for limit in raw.split(',') {
+        let (direction, rate) = limit.split_once(':').ok_or("expected a direction:BPS pair")?;
+        let slot = match direction {
+            "upload" => &mut spec.upload,
+            "download" => &mut spec.download,
+            "total" => &mut spec.total,
+            _ => return Err("direction must be upload, download or total"),
+        };
+        if slot.replace(parse_bps(rate)?).is_some() {
+            return Err("duplicate rate limit for the same direction");
+        }
+    }
+    Ok(spec)
 }
 
 fn parse_bypass_userinfo(auth_str: &str) -> Result<(Option<String>, Option<String>), DynError> {
@@ -463,6 +536,12 @@ pub(crate) fn load_config(param: Param) -> Result<Config, DynError> {
 }
 
 fn log_config(config: &Config) {
+    for (ip, rate) in &config.client_ip_limits {
+        info!("Client IP {ip} rate limits (bit/s): {}", rate.spec());
+    }
+    if !config.proxy_user_limits.is_empty() {
+        info!("Proxy user rate limit count: {}", config.proxy_user_limits.len());
+    }
     if !config.allow_cidrs.0.is_empty() {
         info!("Only allowing static content access from networks: {:?}", config.allow_cidrs.0);
     }
@@ -677,6 +756,87 @@ mod tests {
             .to_string();
         assert!(!error.contains("secret"), "error must not leak password: {error}");
         Ok(())
+    }
+
+    #[test]
+    fn traffic_shaping_configuration_uses_exact_bps_and_canonical_ips() -> Result<(), DynError> {
+        let config = Config::try_from(Param::try_parse_from([
+            "proxy",
+            "--client-ip-rate-limit=::ffff:116.231.106.109=20000000",
+            "--client-ip-rate-limit=::1=8000",
+            "--users=alice:fixture",
+            "--proxy-user-rate-limit=alice=16000",
+        ])?)?;
+        assert_eq!(
+            config.client_ip_limits[&"116.231.106.109".parse::<IpAddr>()?]
+                .spec()
+                .total,
+            NonZeroU64::new(20_000_000)
+        );
+        assert_eq!(config.client_ip_limits[&IpAddr::V6(Ipv6Addr::LOCALHOST)].spec().total, NonZeroU64::new(8_000));
+        assert_eq!(config.proxy_user_limits["alice"].spec().total, NonZeroU64::new(16_000));
+        Ok(())
+    }
+
+    #[test]
+    fn traffic_shaping_accepts_directional_rules_for_ipv6_and_usernames() -> Result<(), DynError> {
+        let config = Config::try_from(Param::try_parse_from([
+            "proxy",
+            "--client-ip-rate-limit=2001:db8::1=upload:5000000",
+            "--users=a=b:fixture",
+            "--proxy-user-rate-limit=a=b=download:20000000,total:22000000,upload:4000000",
+        ])?)?;
+        assert_eq!(
+            config.client_ip_limits[&"2001:db8::1".parse::<IpAddr>()?].spec(),
+            RateSpec {
+                upload: NonZeroU64::new(5_000_000),
+                ..RateSpec::default()
+            }
+        );
+        assert_eq!(
+            config.proxy_user_limits["a=b"].spec(),
+            RateSpec {
+                total: NonZeroU64::new(22_000_000),
+                upload: NonZeroU64::new(4_000_000),
+                download: NonZeroU64::new(20_000_000),
+            }
+        );
+        assert_eq!(parse_rate_spec("total:20000000"), parse_rate_spec("20000000"));
+        Ok(())
+    }
+
+    #[test]
+    fn traffic_shaping_rejects_invalid_and_duplicate_rules() {
+        for flags in [
+            &["--client-ip-rate-limit=127.0.0.1:1"][..],
+            &["--client-ip-rate-limit=bad=100"],
+            &["--client-ip-rate-limit=127.0.0.1=0"],
+            &[
+                "--client-ip-rate-limit=127.0.0.1=1",
+                "--client-ip-rate-limit=::ffff:127.0.0.1=2",
+            ],
+            &["--proxy-user-rate-limit=bob=100"],
+            &["--proxy-user-rate-limit=alice=20Mbps"],
+            &["--client-ip-rate-limit=127.0.0.1=download:"],
+            &["--client-ip-rate-limit=127.0.0.1=download:0"],
+            &["--client-ip-rate-limit=127.0.0.1=downstream:10"],
+            &["--proxy-user-rate-limit=alice=upload:1,upload:2"],
+            &["--proxy-user-rate-limit=alice=total:18446744073709551616"],
+            &["--proxy-user-rate-limit=alice=download:10,"],
+            &["--proxy-user-rate-limit=alice=100,download:10"],
+            &[
+                "--proxy-user-rate-limit=alice=upload:1",
+                "--proxy-user-rate-limit=alice=download:2",
+            ],
+            &["--proxy-user-rate-limit=alice=1", "--proxy-user-rate-limit=alice=2"],
+        ] {
+            let param = Param::parse_from(
+                ["proxy", "--users=alice:fixture"]
+                    .into_iter()
+                    .chain(flags.iter().copied()),
+            );
+            assert!(Config::try_from(param).is_err(), "{flags:?}");
+        }
     }
 
     #[test]

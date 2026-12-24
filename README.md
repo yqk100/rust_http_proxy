@@ -39,6 +39,7 @@
 ### 🔧 其他特性
 
 - **多端口、多用户**：支持同时监听多个端口，配置多个用户认证
+- **双向流量整形**：可按 TCP 客户端 IP 或已认证的正向代理用户名限制上行、下行或两者合计；CONNECT 和成功升级的正向 WebSocket 在客户端 TCP 层应用账号限速，同一规则跨连接和监听端口共享（见 [限速配置](docs/cli-options.md#按客户端-ip-或代理用户名限速)）。
 - **连接管理**：10 分钟空闲自动关闭连接，节省资源
 - **跨平台**：支持 Linux、macOS、Windows，提供 [Windows 服务模式](docs/windows-service.md)
 
@@ -110,6 +111,7 @@ curl https://ip.im/info -U "username:password" -x https://localhost:7788 --proxy
 | [HTTPS MITM](docs/mitm.md) | MITM 配置、管理面板与实时明文查看（断线重连自动同步、历史浏览保留窗口）、Stub 响应 |
 | [静态文件托管](docs/static-file-serving.md) | 静态资源托管、Basic 认证、缓存控制、基于域名和路径的高级配置 |
 | [反向代理](docs/reverse-proxy.md) | 反向代理规则、upstream 配置项、GitHub 资源代理、快捷反向代理 |
+| [转发与性能回归](docs/forwarding-performance.md) | CONNECT、WebSocket、HTTP 流式转发、限速竞争与吞吐/CPU A/B 测试 |
 | [可观测性与监控](docs/observability.md) | Prometheus metrics、Grafana 大盘、实时网速监控 |
 | [Cargo Features](docs/cargo-features.md) | eBPF 增强、jemalloc、aws-lc-rs 编译特性 |
 | [高匿代理实现](docs/elite-proxy.md) | 代理特征清除与抓包验证 |

@@ -1,20 +1,22 @@
 use std::{
     io::{self, ErrorKind},
     net::SocketAddr,
+    sync::Arc,
 };
 
 use crate::{
     METRICS,
-    address::host_addr,
+    address::{Address, host_addr},
     axum_handler,
     config::ForwardBypassConfig,
     forward_proxy_client::{Http1TargetForm, Route},
+    traffic_shaping::{Direction, RateLimit, ShapedBody, SocketUserLimit},
 };
 use {io_x::CounterIO, prom_label::LabelImpl};
 
 use axum::extract::Request;
 use http::{header::HOST, header::HeaderValue};
-use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt, combinators::BoxBody};
 use hyper::body::Incoming;
 use hyper::{Method, Response, body::Bytes, http};
 use hyper_util::rt::TokioIo;
@@ -29,22 +31,17 @@ use super::http::{
 use super::labels::AccessLabel;
 use super::padding::connect_established;
 use super::parent_connect::{ParentTunnelError, open_parent_tunnel};
-use super::tunnel::{dial_direct_tunnel, promote_websocket_upgrade, tunnel};
+use super::tunnel::{
+    DEFAULT_TUNNEL_BUF_SIZE, dial_direct_tunnel, promote_websocket_upgrade, tunnel, tunnel_download_buf_size,
+};
 
 impl ProxyHandler {
-    fn should_mitm(&self, req: &Request<Incoming>) -> bool {
-        let Some(addr) = host_addr(req.uri()) else {
-            return false;
-        };
-        self.mitm_manager.should_mitm(&addr.host())
-    }
-
     pub(super) async fn handle_forward_proxy(
         &self, req: Request<Incoming>, client_socket_addr: SocketAddr,
     ) -> Result<InterceptResultAdapter, io::Error> {
         let username =
             match axum_handler::check_auth(req.headers(), http::header::PROXY_AUTHORIZATION, &self.config.basic_auth) {
-                Ok(username) => username.unwrap_or("unknown".to_owned()),
+                Ok(username) => username,
                 Err(e) => {
                     warn!("auth check from {} error: {}", { client_socket_addr }, e);
                     return if self.config.never_ask_for_auth {
@@ -54,19 +51,48 @@ impl ProxyHandler {
                     };
                 }
             };
+        let limit = username
+            .as_ref()
+            .and_then(|name| self.config.proxy_user_limits.get(name));
+        let connect_target = if req.method() == Method::CONNECT {
+            if !matches!(req.version(), http::Version::HTTP_11 | http::Version::HTTP_2) {
+                return Ok(InterceptResultAdapter::Return(text_response(
+                    http::StatusCode::HTTP_VERSION_NOT_SUPPORTED,
+                    "CONNECT is only supported over HTTP/1.1 and HTTP/2",
+                )));
+            }
+            let Some(target) = host_addr(req.uri()) else {
+                return Ok(InterceptResultAdapter::Return(invalid_connect_target(req.uri())));
+            };
+            if let Some(limit) = limit {
+                let Some(socket_limit) = req.extensions().get::<SocketUserLimit>() else {
+                    return Ok(InterceptResultAdapter::Return(text_response(
+                        http::StatusCode::NOT_IMPLEMENTED,
+                        "CONNECT account rate limiting requires TCP connection context",
+                    )));
+                };
+                // The first authenticated rule wins for the entire client TCP connection.
+                socket_limit.bind_first(limit.clone());
+            }
+            Some(target)
+        } else {
+            None
+        };
+        let username = username.unwrap_or_else(|| "unknown".to_owned());
         self.record_forward_request(&req, client_socket_addr, &username);
 
-        let response = if req.method() == Method::CONNECT {
-            if self.should_mitm(&req) {
-                self.mitm_proxy(req, client_socket_addr, username)
+        let response = if let Some(target) = connect_target {
+            if self.mitm_manager.should_mitm(&target.host()) {
+                self.mitm_proxy(req, client_socket_addr, username, target)
             } else if let Some(bypass) = self.config.forward_bypass.as_ref() {
-                self.tunnel_proxy_bypass(req, client_socket_addr, username, bypass)
+                self.tunnel_proxy_bypass(req, client_socket_addr, username, target, bypass)
                     .await
             } else {
-                self.tunnel_proxy(req, client_socket_addr, username)
+                self.tunnel_proxy(req, client_socket_addr, username, target)
             }
         } else {
-            self.simple_proxy(req, client_socket_addr, username).await
+            self.simple_proxy(req, client_socket_addr, username, limit.cloned())
+                .await
         };
         response.map(InterceptResultAdapter::Return)
     }
@@ -106,23 +132,45 @@ impl ProxyHandler {
     /// 处理 WebSocket 升级请求（正向代理场景）
     async fn handle_websocket_upgrade_forward(
         &self, mut req: Request<Incoming>, traffic_label: AccessLabel, ipv6_first: Option<bool>,
-        target_form: Http1TargetForm,
+        target_form: Http1TargetForm, limit: Option<Arc<RateLimit>>,
     ) -> Result<Response<BoxBody<Bytes, io::Error>>, io::Error> {
         debug!("[forward] WebSocket upgrade request to {}", traffic_label.target);
+
+        let socket_limit = if limit.is_some() {
+            let Some(socket_limit) = req.extensions_mut().remove::<SocketUserLimit>() else {
+                return Ok(text_response(
+                    http::StatusCode::NOT_IMPLEMENTED,
+                    "WebSocket account rate limiting requires TCP connection context",
+                ));
+            };
+            Some(socket_limit)
+        } else {
+            None
+        };
 
         // 在消费 request 之前先获取客户端的 upgrade future
         let client_upgrade = hyper::upgrade::on(&mut req);
 
         let mut upstream_response = self
             .forward_proxy_client
-            .send_upgrade_request(req, &traffic_label, Route::Direct { ipv6_first }, target_form)
+            .send_upgrade_request(
+                req.map(|body| ShapedBody::new(body, limit.clone(), Direction::Upload)),
+                &traffic_label,
+                Route::Direct { ipv6_first },
+                target_form,
+            )
             .await?;
 
-        if !promote_websocket_upgrade(&mut upstream_response, client_upgrade, None, "forward") {
+        if !promote_websocket_upgrade(&mut upstream_response, client_upgrade, None, "forward", DEFAULT_TUNNEL_BUF_SIZE)
+        {
             warn!("[forward] WebSocket upgrade failed, upstream returned: {}", upstream_response.status());
             return Err(io::Error::other(format!("WebSocket upgrade failed: {}", upstream_response.status())));
         }
 
+        // Bind only after a successful upstream upgrade, before the client-facing 101 is written.
+        if let (Some(socket_limit), Some(limit)) = (socket_limit, limit) {
+            socket_limit.bind_first(limit);
+        }
         info!("[forward] WebSocket upgrade successful, status: {}", upstream_response.status());
         Ok(upstream_response.map(boxed_io_body))
     }
@@ -132,6 +180,7 @@ impl ProxyHandler {
     /// 配置了 forward_bypass 时请求保持 absolute-form，直接发给父代理。
     async fn simple_proxy(
         &self, mut req: Request<Incoming>, client_socket_addr: SocketAddr, username: String,
+        limit: Option<Arc<RateLimit>>,
     ) -> Result<Response<BoxBody<Bytes, io::Error>>, io::Error> {
         // 先检测是否是 WebSocket 升级请求（在 request 被消费之前）
         let is_websocket = is_websocket_upgrade(&req);
@@ -166,10 +215,11 @@ impl ProxyHandler {
                 req.uri(),
             );
             return self
-                .handle_websocket_upgrade_forward(req, access_label, ipv6_first, target_form)
+                .handle_websocket_upgrade_forward(req, access_label, ipv6_first, target_form, limit)
                 .await;
         }
 
+        let req = req.map(|body| ShapedBody::new(body, limit.clone(), Direction::Upload));
         let result = if bypass.is_some() {
             debug!("bypass {:?} {} {}", req.version(), req.method(), req.uri());
             self.forward_proxy_client
@@ -183,16 +233,18 @@ impl ProxyHandler {
         if let (Some(_), Err(e)) = (bypass, &result) {
             warn!("[forward_bypass simple_proxy error] [{}]: [{}] {} ", access_label, e.kind(), e);
         }
-        result.map(|resp| resp.map(boxed_io_body))
+        result.map(|resp| match limit {
+            Some(limit) if limit.applies(Direction::Download) => {
+                resp.map(|body| ShapedBody::new(body, Some(limit), Direction::Download).boxed())
+            }
+            _ => resp.map(boxed_io_body),
+        })
     }
 
     async fn tunnel_proxy_bypass(
-        &self, req: Request<Incoming>, client_socket_addr: SocketAddr, username: String,
+        &self, req: Request<Incoming>, client_socket_addr: SocketAddr, username: String, addr: Address,
         forward_bypass_config: &ForwardBypassConfig,
     ) -> Result<Response<BoxBody<Bytes, io::Error>>, io::Error> {
-        let Some(addr) = host_addr(req.uri()) else {
-            return Ok(invalid_connect_target(req.uri()));
-        };
         let access_label = AccessLabel::new(
             client_socket_addr,
             bypass_endpoint(forward_bypass_config),
@@ -200,6 +252,7 @@ impl ProxyHandler {
             Some(forward_bypass_config.is_https),
         );
         let access_tag = access_label.to_string();
+        let download_buf_size = tunnel_download_buf_size(&self.config, &req, client_socket_addr.ip());
         let client_ip = get_client_ip(&req, client_socket_addr);
         // 握手字节也计入流量，所以在写 CONNECT 之前包 CounterIO。
         let counted = |stream| CounterIO::new(stream, METRICS.proxy_traffic.clone(), LabelImpl::new(access_label));
@@ -226,7 +279,7 @@ impl ProxyHandler {
         tokio::task::spawn(async move {
             match hyper::upgrade::on(req).await {
                 Ok(src_upgraded) => {
-                    if let Err(e) = tunnel(TokioIo::new(src_upgraded), dst_stream).await {
+                    if let Err(e) = tunnel(TokioIo::new(src_upgraded), dst_stream, download_buf_size).await {
                         warn!("[forward_bypass tunnel io error] [{}]: [{}] {} ", access_tag, e.kind(), e);
                     }
                 }
@@ -236,10 +289,9 @@ impl ProxyHandler {
         Ok(connect_established())
     }
 
-    /// 代理CONNECT请求
-    /// HTTP/1.1 CONNECT
+    /// 转发 HTTP/1.1 或 HTTP/2 CONNECT 隧道。
     fn tunnel_proxy(
-        &self, req: Request<Incoming>, client_socket_addr: SocketAddr, username: String,
+        &self, req: Request<Incoming>, client_socket_addr: SocketAddr, username: String, addr: Address,
     ) -> Result<Response<BoxBody<Bytes, io::Error>>, io::Error> {
         // Received an HTTP request like:
         // ```
@@ -254,10 +306,8 @@ impl ProxyHandler {
         // Note: only after client received an empty body with STATUS_OK can the
         // connection be upgraded, so we can't return a response inside
         // `on_upgrade` future.
-        let Some(addr) = host_addr(req.uri()) else {
-            return Ok(invalid_connect_target(req.uri()));
-        };
         let ipv6_first = self.config.ipv6_first;
+        let download_buf_size = tunnel_download_buf_size(&self.config, &req, client_socket_addr.ip());
         tokio::task::spawn(async move {
             match hyper::upgrade::on(req).await {
                 Ok(src_upgraded) => {
@@ -271,7 +321,7 @@ impl ProxyHandler {
                     // Dont worry, after the FIN_WAIT_2 timeout, the CLOSE_WAIT connection will close.
                     match dial_direct_tunnel("tunnel", access_label, client_socket_addr, ipv6_first).await {
                         Ok(dst_stream) => {
-                            if let Err(e) = tunnel(TokioIo::new(src_upgraded), dst_stream).await {
+                            if let Err(e) = tunnel(TokioIo::new(src_upgraded), dst_stream, download_buf_size).await {
                                 warn!("[tunnel io error] [{}]: [{}] {} ", access_tag, e.kind(), e);
                             }
                         }
@@ -331,6 +381,75 @@ fn set_target_host_header<B>(req: &mut Request<B>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn tunnels_reject_unsupported_connect_version_and_missing_socket_limit() -> Result<(), crate::DynError> {
+        use crate::{
+            config::{Param, load_config},
+            e2e_test_support::{read_http_head, remove_temp_dir, unique_temp_dir},
+            mitm_manager::MitmManager,
+        };
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use clap::Parser;
+        use hyper::{server::conn::http1, service::service_fn};
+        use tokio::io::AsyncWriteExt;
+
+        let dir = unique_temp_dir("rust_http_proxy_connect_rejections")?;
+        let config = load_config(Param::parse_from([
+            "rust_http_proxy",
+            "--users=alice:fixture",
+            "--proxy-user-rate-limit=alice=download:20000000",
+        ]))?;
+        let manager = MitmManager::open(dir.join("mitm.sqlite3"), false, &[], false, 100, 1024)?;
+        let handler = ProxyHandler::new(Arc::new(config), manager, tokio::sync::broadcast::channel(1).0)?;
+        let peer = "127.0.0.1:12345".parse()?;
+        let auth = STANDARD.encode("alice:fixture");
+        for (request, expected) in [
+            ("CONNECT 127.0.0.1:80 HTTP/1.0\r\n", "505"),
+            ("CONNECT 127.0.0.1:80 HTTP/1.1\r\n", "501"),
+            ("GET http://127.0.0.1:80/ws HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n", "501"),
+        ] {
+            let (mut client, server) = tokio::io::duplex(4096);
+            // Invoke the handler through Hyper without the listener's socket-limit extension.
+            let serve = async {
+                http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(server),
+                        service_fn(|req| async {
+                            match handler.handle(req, peer).await? {
+                                InterceptResultAdapter::Return(response) => Ok(response),
+                                _ => Err(io::Error::other("expected tunnel rejection response")),
+                            }
+                        }),
+                    )
+                    .await?;
+                Ok::<_, crate::DynError>(())
+            };
+            let request = async {
+                client.write_all(format!("{request}Host: 127.0.0.1:80\r\nProxy-Authorization: Basic {auth}\r\nConnection: close\r\n\r\n").as_bytes()).await?;
+                let head = read_http_head(&mut client).await?;
+                assert_eq!(head.split_whitespace().nth(1), Some(expected), "{head}");
+                Ok::<_, crate::DynError>(())
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                tokio::try_join!(serve, request)?;
+                Ok::<_, crate::DynError>(())
+            })
+            .await??;
+        }
+        drop(handler);
+        // The SQLite worker closes its file asynchronously when the manager is dropped.
+        for _ in 0..20 {
+            match remove_temp_dir(&dir) {
+                Err(error) if cfg!(windows) && error.raw_os_error() == Some(32) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                result => return Ok(result?),
+            }
+        }
+        remove_temp_dir(dir)?;
+        Ok(())
+    }
 
     #[test]
     fn security_parent_requests_never_keep_client_proxy_credentials() -> Result<(), crate::DynError> {

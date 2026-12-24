@@ -3,9 +3,9 @@ use tokio::net::TcpStream;
 
 use crate::DynError;
 use crate::e2e_test_support::{
-    WS_PAYLOAD, assert_switching_protocols, connect_to_mitm_target, read_http_head, read_ws_frame_payload, start_proxy,
-    start_tls_websocket_echo_server, start_tls_websocket_echo_server_with_h2_alpn, start_websocket_echo_server,
-    timeout_step, unique_temp_dir, write_masked_text_frame, write_test_ca,
+    WS_PAYLOAD, assert_switching_protocols, bulk_ws_payload, connect_to_mitm_target, read_http_head,
+    read_ws_frame_payload, start_proxy, start_tls_websocket_echo_server, start_tls_websocket_echo_server_with_h2_alpn,
+    start_websocket_echo_server, timeout_step, unique_temp_dir, write_masked_text_frame, write_test_ca,
 };
 
 #[tokio::test]
@@ -39,7 +39,7 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
 }
 
 #[tokio::test]
-async fn websocket_upgrade_through_reverse_proxy_is_tunneled() -> Result<(), DynError> {
+async fn reverse_websocket_tunnels_a_large_frame_after_client_half_close() -> Result<(), DynError> {
     let upstream = start_websocket_echo_server().await?;
     let temp_dir = unique_temp_dir("rust_http_proxy_ws_reverse")?;
     let location_config_path = temp_dir.join("locations.yaml");
@@ -79,9 +79,11 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
     stream.write_all(request.as_bytes()).await?;
     assert_switching_protocols(&read_http_head(&mut stream).await?)?;
 
-    write_masked_text_frame(&mut stream, WS_PAYLOAD).await?;
-    let echoed = read_ws_frame_payload(&mut stream).await?;
-    assert_eq!(echoed, WS_PAYLOAD);
+    let payload = bulk_ws_payload();
+    timeout_step("reverse websocket upload", write_masked_text_frame(&mut stream, &payload)).await?;
+    stream.shutdown().await?;
+    let echoed = timeout_step("reverse websocket download", read_ws_frame_payload(&mut stream)).await?;
+    assert_eq!(echoed, payload);
 
     upstream.task.await??;
     proxy.shutdown().await?;
@@ -119,9 +121,10 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
     tls_stream.write_all(request.as_bytes()).await?;
     assert_switching_protocols(&timeout_step("MITM websocket response", read_http_head(&mut tls_stream)).await?)?;
 
-    write_masked_text_frame(&mut tls_stream, WS_PAYLOAD).await?;
+    let payload = bulk_ws_payload();
+    timeout_step("MITM websocket upload", write_masked_text_frame(&mut tls_stream, &payload)).await?;
     let echoed = timeout_step("MITM websocket echo", read_ws_frame_payload(&mut tls_stream)).await?;
-    assert_eq!(echoed, WS_PAYLOAD);
+    assert_eq!(echoed, payload);
 
     upstream.task.await??;
     proxy.shutdown().await?;

@@ -27,7 +27,7 @@ use crate::{
     proxy::{
         http::{SchemeHostPort, full_body, get_client_ip, is_websocket_upgrade, origin_form},
         labels::AccessLabel,
-        tunnel::promote_websocket_upgrade,
+        tunnel::{DEFAULT_TUNNEL_BUF_SIZE, promote_websocket_upgrade},
     },
     reverse_proxy_client::ReverseProxyClient,
 };
@@ -325,7 +325,8 @@ async fn forward_to_dynamic_mitm_stub(
     record_response_head(&manager, record_id.as_deref(), &response, None);
 
     if let Some(client_upgrade) = client_upgrade {
-        if promote_websocket_upgrade(&mut response, client_upgrade, None, "mitm dynamic stub") {
+        if promote_websocket_upgrade(&mut response, client_upgrade, None, "mitm dynamic stub", DEFAULT_TUNNEL_BUF_SIZE)
+        {
             info!("[mitm dynamic stub] WebSocket upgrade successful for {access_label}");
             if let Some(id) = record_id.as_ref() {
                 manager.finish_record(id, "upgraded");
@@ -394,7 +395,7 @@ async fn handle_mitm_websocket_upgrade(
         Some("WebSocket payload frames are not captured".to_owned()),
     );
 
-    if !promote_websocket_upgrade(&mut upstream_response, client_upgrade, None, "mitm") {
+    if !promote_websocket_upgrade(&mut upstream_response, client_upgrade, None, "mitm", DEFAULT_TUNNEL_BUF_SIZE) {
         warn!("[mitm] WebSocket upgrade failed, upstream returned: {}", upstream_response.status());
         return Ok(map_mitm_response_body(upstream_response, context.manager, record_id));
     }

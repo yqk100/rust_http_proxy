@@ -1,6 +1,6 @@
 use std::{io, net::SocketAddr, time::Duration};
 
-use crate::{METRICS, address::host_addr, config::ForwardBypassConfig};
+use crate::{METRICS, address::Address, config::ForwardBypassConfig};
 use {
     io_x::{CounterIO, TimeoutIO},
     prom_label::LabelImpl,
@@ -20,11 +20,11 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::proxy::connect::bypass_endpoint;
 use crate::proxy::handler::ProxyHandler;
-use crate::proxy::http::{get_client_ip, invalid_connect_target, text_response};
+use crate::proxy::http::{get_client_ip, text_response};
 use crate::proxy::labels::AccessLabel;
 use crate::proxy::padding::connect_established;
 use crate::proxy::parent_connect::open_parent_tunnel;
-use crate::proxy::tunnel::{dial_direct_tunnel, tunnel};
+use crate::proxy::tunnel::{DEFAULT_TUNNEL_BUF_SIZE, dial_direct_tunnel, tunnel};
 
 use super::request::{MitmRequestContext, handle_mitm_request};
 
@@ -33,14 +33,10 @@ const MITM_PROTOCOL_PEEK_MAX: usize = 5;
 const MITM_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl ProxyHandler {
-    /// 代理CONNECT请求
-    /// HTTP/1.1 CONNECT
+    /// 处理 HTTP/1.1 或 HTTP/2 CONNECT 上的 TLS 流量。
     pub(crate) fn mitm_proxy(
-        &self, req: Request<Incoming>, client_socket_addr: SocketAddr, username: String,
+        &self, req: Request<Incoming>, client_socket_addr: SocketAddr, username: String, addr: Address,
     ) -> Result<Response<BoxBody<Bytes, io::Error>>, io::Error> {
-        let Some(addr) = host_addr(req.uri()) else {
-            return Ok(invalid_connect_target(req.uri()));
-        };
         let Some(mitm_authority) = self.config.mitm_authority.as_ref().cloned() else {
             return Ok(text_response(http::StatusCode::BAD_REQUEST, "MITM is not enabled"));
         };
@@ -256,13 +252,13 @@ where
             // 非 HTTP 回退在客户端已经收到 200 之后才握手，流量从隧道开始才计数。
             let parent_stream = open_parent_tunnel(config, target, &client_ip, true, |stream| stream).await?;
             let target_io = CounterIO::new(parent_stream, METRICS.proxy_traffic.clone(), LabelImpl::new(access_label));
-            tunnel(client_io, target_io).await
+            tunnel(client_io, target_io, DEFAULT_TUNNEL_BUF_SIZE).await
         }
         None => {
             let access_label = AccessLabel::new(client_socket_addr, target, username, None);
             let target_io =
                 dial_direct_tunnel("mitm bypass tunnel", access_label, client_socket_addr, ipv6_first).await?;
-            tunnel(client_io, target_io).await
+            tunnel(client_io, target_io, DEFAULT_TUNNEL_BUF_SIZE).await
         }
     }
 }
