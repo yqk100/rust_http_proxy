@@ -25,6 +25,7 @@ use super::{
     handler::{InterceptResultAdapter, ProxyHandler},
     http::{LocationAccess, SchemeHostPort, authorize_location, boxed_io_body, is_websocket_upgrade},
     labels::{AccessLabel, ReverseProxyReqLabel},
+    tunnel::tunnel_download_buf_size,
 };
 
 static ALL_REVERSE_PROXY_REQ: LazyLock<LabelImpl<ReverseProxyReqLabel>> = LazyLock::new(|| {
@@ -90,6 +91,7 @@ impl ProxyHandler {
                     original_scheme_host_port,
                     location,
                 );
+                let download_buf_size = tunnel_download_buf_size(config, &request, client_socket_addr.ip());
                 // 在消费 request 之前，先获取客户端的 upgrade future
                 let client_upgrade_fut = hyper::upgrade::on(&mut request);
                 let BuiltUpstreamRequest {
@@ -109,6 +111,7 @@ impl ProxyHandler {
                     &connection_key,
                     &self.reverse_proxy_http1_client,
                     self.config.ipv6_first,
+                    download_buf_size,
                 )
                 .await;
             }

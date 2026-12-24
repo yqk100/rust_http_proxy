@@ -32,6 +32,8 @@ rust_http_proxy --client-ip-rate-limit 116.231.106.109=upload:5000000 \
 - CONNECT 仅支持 HTTP/1.1 和 HTTP/2；HTTP/1.0 等版本返回 `505`。处理 CONNECT 或正向 WebSocket 升级时，若账号配置了限速但入口无法提供 TCP 连接上下文，返回 `501`，不会退回到隧道内限速或放行。
 - 限速控制持续传输速率，每项配额允许约 10 毫秒额度的短时突发（最低 1 字节）。以 20 Mbit/s 为例，空闲后最多积攒 25,000 字节额度。
 
+开发和回归验证见[转发、缓冲与性能回归](forwarding-performance.md)，其中列出共享配额的端到端测试和压测命令。
+
 ## 参数列表
 
 `rust_http_proxy` 的全部命令行参数如下（`rust_http_proxy --help` 输出）：

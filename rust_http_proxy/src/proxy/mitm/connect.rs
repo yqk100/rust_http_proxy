@@ -24,7 +24,7 @@ use crate::proxy::http::{get_client_ip, text_response};
 use crate::proxy::labels::AccessLabel;
 use crate::proxy::padding::connect_established;
 use crate::proxy::parent_connect::open_parent_tunnel;
-use crate::proxy::tunnel::{dial_direct_tunnel, tunnel};
+use crate::proxy::tunnel::{DEFAULT_TUNNEL_BUF_SIZE, dial_direct_tunnel, tunnel};
 
 use super::request::{MitmRequestContext, handle_mitm_request};
 
@@ -252,13 +252,13 @@ where
             // 非 HTTP 回退在客户端已经收到 200 之后才握手，流量从隧道开始才计数。
             let parent_stream = open_parent_tunnel(config, target, &client_ip, true, |stream| stream).await?;
             let target_io = CounterIO::new(parent_stream, METRICS.proxy_traffic.clone(), LabelImpl::new(access_label));
-            tunnel(client_io, target_io).await
+            tunnel(client_io, target_io, DEFAULT_TUNNEL_BUF_SIZE).await
         }
         None => {
             let access_label = AccessLabel::new(client_socket_addr, target, username, None);
             let target_io =
                 dial_direct_tunnel("mitm bypass tunnel", access_label, client_socket_addr, ipv6_first).await?;
-            tunnel(client_io, target_io).await
+            tunnel(client_io, target_io, DEFAULT_TUNNEL_BUF_SIZE).await
         }
     }
 }

@@ -366,6 +366,40 @@ pub(crate) async fn start_tcp_echo_server() -> Result<TestServer, DynError> {
     Ok(TestServer { addr, task })
 }
 
+pub(crate) const BULK_TUNNEL_BYTES: usize = 128 * 1024 + 37;
+
+pub(crate) async fn start_tcp_half_close_echo_server() -> Result<TestServer, DynError> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let addr = listener.local_addr()?;
+    let task = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await?;
+        let mut received = Vec::new();
+        // Respond only after the client half-close traverses the tunnel.
+        stream.read_to_end(&mut received).await?;
+        stream.write_all(&received).await?;
+        stream.shutdown().await?;
+        Ok(())
+    });
+    Ok(TestServer { addr, task })
+}
+
+pub(crate) async fn assert_bulk_tunnel_echo<T: AsyncRead + AsyncWrite + Unpin>(stream: &mut T) -> io::Result<()> {
+    // Uneven tail and nonuniform bytes expose truncation, duplication and reordering.
+    let payload: Vec<_> = (0..BULK_TUNNEL_BYTES)
+        .map(|index| ((index + index / 251) % 251) as u8)
+        .collect();
+    timeout_step("bulk tunnel echo after client EOF", async {
+        stream.write_all(&payload).await?;
+        stream.shutdown().await?;
+        let mut echoed = Vec::new();
+        stream.read_to_end(&mut echoed).await?;
+        assert_eq!(echoed.len(), payload.len());
+        assert!(echoed == payload, "bulk tunnel corrupted the payload");
+        Ok::<_, io::Error>(())
+    })
+    .await
+}
+
 pub(crate) async fn start_tcp_banner_server() -> Result<TestServer, DynError> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let addr = listener.local_addr()?;
@@ -855,20 +889,42 @@ pub(crate) fn assert_switching_protocols(response_head: &str) -> io::Result<()> 
     }
 }
 
+pub(crate) fn bulk_ws_payload() -> Vec<u8> {
+    (0..(32 * 1024 + 37)).map(|index| b'a' + (index % 26) as u8).collect()
+}
+
 pub(crate) async fn write_masked_text_frame<T>(stream: &mut T, payload: &[u8]) -> io::Result<()>
 where
     T: AsyncWrite + Unpin,
 {
-    if payload.len() > 125 {
-        return Err(io::Error::new(ErrorKind::InvalidInput, "test payload is too large"));
-    }
-    let mask = [0x11, 0x22, 0x33, 0x44];
-    let mut frame = Vec::with_capacity(6 + payload.len());
+    write_ws_text_frame(stream, payload, Some([0x11, 0x22, 0x33, 0x44])).await
+}
+
+async fn write_ws_text_frame<T>(stream: &mut T, payload: &[u8], mask: Option<[u8; 4]>) -> io::Result<()>
+where
+    T: AsyncWrite + Unpin,
+{
+    let len = u16::try_from(payload.len())
+        .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "test payload is too large"))?;
+    let mut frame = Vec::with_capacity(8 + payload.len());
+    let mask_bit = if mask.is_some() { 0x80 } else { 0 };
     frame.push(0x81);
-    frame.push(0x80 | payload.len() as u8);
-    frame.extend_from_slice(&mask);
-    for (idx, byte) in payload.iter().enumerate() {
-        frame.push(byte ^ mask[idx % mask.len()]);
+    if len <= 125 {
+        frame.push(mask_bit | len as u8);
+    } else {
+        frame.push(mask_bit | 126);
+        frame.extend_from_slice(&len.to_be_bytes());
+    }
+    if let Some(mask) = mask {
+        frame.extend_from_slice(&mask);
+        frame.extend(
+            payload
+                .iter()
+                .enumerate()
+                .map(|(idx, byte)| byte ^ mask[idx % mask.len()]),
+        );
+    } else {
+        frame.extend_from_slice(payload);
     }
     stream.write_all(&frame).await
 }
@@ -950,7 +1006,7 @@ Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\
         )
         .await?;
     let payload = read_ws_frame_payload(stream).await?;
-    write_unmasked_text_frame(stream, &payload).await?;
+    write_ws_text_frame(stream, &payload, None).await?;
     Ok(())
 }
 
@@ -1004,18 +1060,4 @@ async fn wait_for_tcp(addr: (&str, u16)) -> io::Result<()> {
             Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
         }
     }
-}
-
-async fn write_unmasked_text_frame<T>(stream: &mut T, payload: &[u8]) -> io::Result<()>
-where
-    T: AsyncWrite + Unpin,
-{
-    if payload.len() > 125 {
-        return Err(io::Error::new(ErrorKind::InvalidInput, "test payload is too large"));
-    }
-    let mut frame = Vec::with_capacity(2 + payload.len());
-    frame.push(0x81);
-    frame.push(payload.len() as u8);
-    frame.extend_from_slice(payload);
-    stream.write_all(&frame).await
 }

@@ -192,6 +192,10 @@ impl SocketUserLimit {
     pub(crate) fn bind_first(&self, limit: Arc<RateLimit>) {
         self.0.get_or_init(|| limit);
     }
+
+    pub(crate) fn has_total(&self) -> bool {
+        self.0.get().is_some_and(|limit| limit.spec().total.is_some())
+    }
 }
 
 enum IoLimit {
@@ -347,7 +351,7 @@ where
             cx,
             &mut this.timer,
             this.pending.len(),
-            false,
+            matches!(this.direction, Direction::Download) || limit.spec.total.is_some(),
             |_, allowed| { Poll::Ready(Ok(allowed)) }
         ))?;
         Poll::Ready(Some(Ok(Frame::data(this.pending.split_to(len)))))
@@ -400,6 +404,53 @@ mod tests {
         assert_eq!(write.await.unwrap(), 12_500);
         assert_eq!(receiver.read(&mut data).await.unwrap(), 12_500);
         assert!(data[..12_500].iter().all(|&byte| byte == 9));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_failed_and_short_io_only_debit_bytes_actually_transferred() {
+        let limit = RateLimit::new(RateSpec {
+            total: NonZeroU64::new(8_000),
+            upload: NonZeroU64::new(8_000),
+            download: NonZeroU64::new(8_000),
+        });
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut timer = None;
+        assert!(
+            limit
+                .poll_transfer(Direction::Upload, &mut cx, &mut timer, 100, false, |_, allowed| {
+                    assert_eq!(allowed, 10);
+                    Poll::Pending
+                })
+                .is_pending()
+        );
+        assert!(matches!(
+            limit.poll_transfer(Direction::Upload, &mut cx, &mut timer, 100, false, |_, allowed| {
+                assert_eq!(allowed, 10);
+                Poll::Ready(Err(io::Error::other("test I/O failed")))
+            }),
+            Poll::Ready(Err(_))
+        ));
+        assert!(matches!(
+            limit.poll_transfer(Direction::Upload, &mut cx, &mut timer, 100, false, |_, allowed| {
+                assert_eq!(allowed, 10);
+                Poll::Ready(Ok(3))
+            }),
+            Poll::Ready(Ok(3))
+        ));
+        assert!(matches!(
+            limit.poll_transfer(Direction::Download, &mut cx, &mut timer, 100, true, |_, allowed| {
+                assert_eq!(allowed, 7, "the shared total must only debit the three bytes actually read");
+                Poll::Ready(Ok(allowed))
+            }),
+            Poll::Ready(Ok(7))
+        ));
+        assert!(
+            limit
+                .poll_transfer(Direction::Upload, &mut cx, &mut timer, 100, false, |_, _| {
+                    panic!("the two successful transfers already spent the entire shared burst")
+                })
+                .is_pending()
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -469,6 +520,46 @@ mod tests {
         assert_eq!(io.write(&payload).await.unwrap(), 10);
         // Upload has replenished its own budget, but can't pass when the total bucket is empty.
         assert!(poll!(std::pin::pin!(io.read(&mut buf))).is_pending());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn body_downloads_and_shared_uploads_batch_credit_without_holding_small_tail() {
+        for (direction, spec) in [
+            (
+                Direction::Download,
+                RateSpec {
+                    download: NonZeroU64::new(8_000),
+                    ..RateSpec::default()
+                },
+            ),
+            (
+                Direction::Upload,
+                RateSpec {
+                    total: NonZeroU64::new(8_000),
+                    ..RateSpec::default()
+                },
+            ),
+        ] {
+            let limit = Arc::new(RateLimit::new(spec));
+            let inner = Full::new(Bytes::from_static(b"0123456789abcdeXYZ"));
+            let mut body = ShapedBody::new(inner, Some(limit), direction);
+            assert_eq!(body.frame().await.unwrap().unwrap().into_data().unwrap(), "0123456789");
+
+            tokio::time::advance(Duration::from_millis(1)).await;
+            assert!(poll!(std::pin::pin!(body.frame())).is_pending(), "one byte must not trigger a body frame");
+            tokio::time::advance(Duration::from_millis(4)).await;
+            let Poll::Ready(Some(Ok(frame))) = poll!(std::pin::pin!(body.frame())) else {
+                panic!("a full refill quantum should be ready");
+            };
+            assert_eq!(frame.into_data().unwrap(), "abcde");
+
+            tokio::time::advance(Duration::from_millis(3)).await;
+            let Poll::Ready(Some(Ok(frame))) = poll!(std::pin::pin!(body.frame())) else {
+                panic!("a short tail should not wait for a full refill quantum");
+            };
+            assert_eq!(frame.into_data().unwrap(), "XYZ");
+            assert!(body.is_end_stream());
+        }
     }
 
     #[tokio::test(start_paused = true)]

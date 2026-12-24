@@ -31,7 +31,9 @@ use super::http::{
 use super::labels::AccessLabel;
 use super::padding::connect_established;
 use super::parent_connect::{ParentTunnelError, open_parent_tunnel};
-use super::tunnel::{dial_direct_tunnel, promote_websocket_upgrade, tunnel};
+use super::tunnel::{
+    DEFAULT_TUNNEL_BUF_SIZE, dial_direct_tunnel, promote_websocket_upgrade, tunnel, tunnel_download_buf_size,
+};
 
 impl ProxyHandler {
     pub(super) async fn handle_forward_proxy(
@@ -159,7 +161,8 @@ impl ProxyHandler {
             )
             .await?;
 
-        if !promote_websocket_upgrade(&mut upstream_response, client_upgrade, None, "forward") {
+        if !promote_websocket_upgrade(&mut upstream_response, client_upgrade, None, "forward", DEFAULT_TUNNEL_BUF_SIZE)
+        {
             warn!("[forward] WebSocket upgrade failed, upstream returned: {}", upstream_response.status());
             return Err(io::Error::other(format!("WebSocket upgrade failed: {}", upstream_response.status())));
         }
@@ -249,6 +252,7 @@ impl ProxyHandler {
             Some(forward_bypass_config.is_https),
         );
         let access_tag = access_label.to_string();
+        let download_buf_size = tunnel_download_buf_size(&self.config, &req, client_socket_addr.ip());
         let client_ip = get_client_ip(&req, client_socket_addr);
         // 握手字节也计入流量，所以在写 CONNECT 之前包 CounterIO。
         let counted = |stream| CounterIO::new(stream, METRICS.proxy_traffic.clone(), LabelImpl::new(access_label));
@@ -275,7 +279,7 @@ impl ProxyHandler {
         tokio::task::spawn(async move {
             match hyper::upgrade::on(req).await {
                 Ok(src_upgraded) => {
-                    if let Err(e) = tunnel(TokioIo::new(src_upgraded), dst_stream).await {
+                    if let Err(e) = tunnel(TokioIo::new(src_upgraded), dst_stream, download_buf_size).await {
                         warn!("[forward_bypass tunnel io error] [{}]: [{}] {} ", access_tag, e.kind(), e);
                     }
                 }
@@ -303,6 +307,7 @@ impl ProxyHandler {
         // connection be upgraded, so we can't return a response inside
         // `on_upgrade` future.
         let ipv6_first = self.config.ipv6_first;
+        let download_buf_size = tunnel_download_buf_size(&self.config, &req, client_socket_addr.ip());
         tokio::task::spawn(async move {
             match hyper::upgrade::on(req).await {
                 Ok(src_upgraded) => {
@@ -316,7 +321,7 @@ impl ProxyHandler {
                     // Dont worry, after the FIN_WAIT_2 timeout, the CLOSE_WAIT connection will close.
                     match dial_direct_tunnel("tunnel", access_label, client_socket_addr, ipv6_first).await {
                         Ok(dst_stream) => {
-                            if let Err(e) = tunnel(TokioIo::new(src_upgraded), dst_stream).await {
+                            if let Err(e) = tunnel(TokioIo::new(src_upgraded), dst_stream, download_buf_size).await {
                                 warn!("[tunnel io error] [{}]: [{}] {} ", access_tag, e.kind(), e);
                             }
                         }

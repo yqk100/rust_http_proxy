@@ -94,7 +94,7 @@ impl LocationConfig {
 pub(crate) async fn handle_websocket_upgrade_reverse(
     upstream_req: Request<Incoming>, client_upgrade_fut: hyper::upgrade::OnUpgrade, traffic_label: AccessLabel,
     connection_key: &DirectConnectionKey, reverse_client: &ReverseProxyClient<BoxBody<Bytes, io::Error>>,
-    ipv6_first: Option<bool>,
+    ipv6_first: Option<bool>, download_buf_size: usize,
 ) -> Result<Response<BoxBody<Bytes, io::Error>>, io::Error> {
     // 客户端的升级 future 已经在调用前准备好了
 
@@ -105,7 +105,13 @@ pub(crate) async fn handle_websocket_upgrade_reverse(
         .send_request_uncached(upstream_req, connection_key, &traffic_label, ipv6_first)
         .await?;
 
-    let upgraded = promote_websocket_upgrade(&mut upstream_resp, client_upgrade_fut, Some(traffic_label), "reverse");
+    let upgraded = promote_websocket_upgrade(
+        &mut upstream_resp,
+        client_upgrade_fut,
+        Some(traffic_label),
+        "reverse",
+        download_buf_size,
+    );
     if upgraded {
         info!("[reverse] WebSocket upgrade successful, status: {}", upstream_resp.status());
     } else {

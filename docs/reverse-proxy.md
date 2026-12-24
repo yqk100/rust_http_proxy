@@ -2,6 +2,8 @@
 
 `rust_http_proxy` 支持灵活配置反向代理路由规则，正向代理和反向代理均支持 websocket。
 
+普通 HTTP 流式转发与 WebSocket 升级后的字节搬运是两条路径；缓冲选档和压测方法见[转发、缓冲与性能回归](forwarding-performance.md)。
+
 ## 基于配置文件的反向代理
 
 使用 `--location-config-file` 配置反向代理规则：

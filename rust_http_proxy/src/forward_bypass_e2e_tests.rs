@@ -8,13 +8,13 @@ use tokio::net::TcpStream;
 
 use crate::DynError;
 use crate::e2e_test_support::{
-    SSH_BANNER, WS_PAYLOAD, assert_ok, assert_switching_protocols, connect_to_mitm_target, connect_to_mitm_target_h2,
-    read_exact_bytes, read_http_head, read_ws_frame_payload, recv_connect_target, recv_forward_request_target,
-    start_forward_bypass_proxy, start_forward_request_proxy, start_plain_http_server, start_proxy,
-    start_tcp_banner_server, start_tcp_echo_server, start_tls_forward_bypass_proxy_requiring_http1_alpn,
-    start_tls_h2_http_server, start_tls_h2_routing_server, start_tls_http_server, start_tls_websocket_echo_server,
-    start_websocket_echo_server, timeout_step, unique_temp_dir, write_masked_text_frame, write_test_ca,
-    write_test_tls_cert,
+    SSH_BANNER, WS_PAYLOAD, assert_bulk_tunnel_echo, assert_ok, assert_switching_protocols, bulk_ws_payload,
+    connect_to_mitm_target, connect_to_mitm_target_h2, read_exact_bytes, read_http_head, read_ws_frame_payload,
+    recv_connect_target, recv_forward_request_target, start_forward_bypass_proxy, start_forward_request_proxy,
+    start_plain_http_server, start_proxy, start_tcp_banner_server, start_tcp_echo_server,
+    start_tcp_half_close_echo_server, start_tls_forward_bypass_proxy_requiring_http1_alpn, start_tls_h2_http_server,
+    start_tls_h2_routing_server, start_tls_http_server, start_tls_websocket_echo_server, start_websocket_echo_server,
+    timeout_step, unique_temp_dir, write_masked_text_frame, write_test_ca, write_test_tls_cert,
 };
 
 #[tokio::test]
@@ -79,9 +79,10 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
     stream.write_all(request.as_bytes()).await?;
     assert_switching_protocols(&timeout_step("forward bypass websocket response", read_http_head(&mut stream)).await?)?;
 
-    write_masked_text_frame(&mut stream, WS_PAYLOAD).await?;
+    let payload = bulk_ws_payload();
+    timeout_step("forward bypass websocket upload", write_masked_text_frame(&mut stream, &payload)).await?;
     let echoed = timeout_step("forward bypass websocket echo", read_ws_frame_payload(&mut stream)).await?;
-    assert_eq!(echoed, WS_PAYLOAD);
+    assert_eq!(echoed, payload);
 
     let target =
         timeout_step("forward bypass request target", recv_forward_request_target(&mut forward_bypass)).await?;
@@ -508,7 +509,7 @@ Connection: close\r\n\
 
 #[tokio::test]
 async fn https_forward_bypass_connect_offers_http1_alpn() -> Result<(), DynError> {
-    let upstream = start_tcp_echo_server().await?;
+    let upstream = start_tcp_half_close_echo_server().await?;
     let mut forward_bypass = start_tls_forward_bypass_proxy_requiring_http1_alpn().await?;
     let proxy = start_proxy(vec![
         "--forward-bypass-url".to_owned(),
@@ -531,9 +532,7 @@ Host: 127.0.0.1:{}\r\n\
         )
         .await?;
     assert_ok(&timeout_step("HTTPS bypass CONNECT response", read_http_head(&mut stream)).await?)?;
-    stream.write_all(WS_PAYLOAD).await?;
-    let echoed = timeout_step("HTTPS bypass CONNECT echo", read_exact_bytes(&mut stream, WS_PAYLOAD.len())).await?;
-    assert_eq!(echoed, WS_PAYLOAD);
+    assert_bulk_tunnel_echo(&mut stream).await?;
 
     let connect_target = timeout_step("HTTPS bypass CONNECT target", recv_connect_target(&mut forward_bypass)).await?;
     assert_eq!(connect_target, format!("127.0.0.1:{}", upstream.addr.port()));

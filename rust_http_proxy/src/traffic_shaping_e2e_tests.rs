@@ -16,8 +16,9 @@ use tokio_rustls::{
 
 use crate::DynError;
 use crate::e2e_test_support::{
-    assert_ok, assert_switching_protocols, read_http_head, read_response, read_ws_frame_payload, remove_temp_dir,
-    reserve_dual_stack_port, start_proxy, unique_temp_dir, write_masked_text_frame, write_test_tls_cert,
+    assert_bulk_tunnel_echo, assert_ok, assert_switching_protocols, read_http_head, read_response,
+    read_ws_frame_payload, remove_temp_dir, reserve_dual_stack_port, start_proxy, start_tcp_half_close_echo_server,
+    timeout_step, unique_temp_dir, write_masked_text_frame, write_test_tls_cert,
 };
 
 const TRANSFER_BYTES: usize = 1_250_000;
@@ -71,9 +72,13 @@ async fn proxy_username_shares_one_budget_across_ips_and_http_and_connect() -> R
     let ipv6 = SocketAddr::from((Ipv6Addr::LOCALHOST, proxy.port));
     let start = Instant::now();
     timeout(DEADLINE, async {
+        // Several tunnel writers race the HTTP body for the same account bucket.
         tokio::try_join!(
-            transfer(ipv4, "alice", ConnectDownload, TRANSFER_BYTES),
-            transfer(ipv6, "alice", HttpUpload, TRANSFER_BYTES)
+            transfer(ipv4, "alice", ConnectDownload, TRANSFER_BYTES / 4),
+            transfer(ipv4, "alice", ConnectDownload, TRANSFER_BYTES / 4),
+            transfer(ipv4, "alice", ConnectDownload, TRANSFER_BYTES / 4),
+            transfer(ipv4, "alice", ConnectDownload, TRANSFER_BYTES / 4),
+            transfer(ipv6, "alice", HttpUpload, TRANSFER_BYTES + 37),
         )
     })
     .await??;
@@ -202,6 +207,47 @@ async fn http2_connect_first_account_limit_shapes_the_shared_socket() -> Result<
     result??;
     proxy.shutdown().await?;
     remove_temp_dir(tmp)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn https_connect_moves_bulk_and_preserves_half_close_over_h1_and_h2() -> Result<(), DynError> {
+    use http_body_util::Empty;
+    use hyper::{Request, body::Bytes, client::conn::http2};
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+
+    for alpn in [b"http/1.1".as_slice(), b"h2".as_slice()] {
+        let upstream = start_tcp_half_close_echo_server().await?;
+        let (proxy, mut tls, tmp) = start_tls_proxy(Vec::new(), alpn).await?;
+        if alpn == b"h2" {
+            let (mut sender, connection) = http2::handshake(TokioExecutor::new(), TokioIo::new(tls)).await?;
+            let driver = tokio::spawn(connection);
+            let request = Request::builder()
+                .method(http::Method::CONNECT)
+                .version(http::Version::HTTP_2)
+                .uri(http::Uri::builder().authority(upstream.addr.to_string()).build()?)
+                .body(Empty::<Bytes>::new())?;
+            let result = timeout_step("H2 bulk CONNECT", async {
+                let response = sender.send_request(request).await?;
+                assert_eq!(response.status(), http::StatusCode::OK);
+                let mut tunnel = TokioIo::new(hyper::upgrade::on(response).await?);
+                assert_bulk_tunnel_echo(&mut tunnel).await.map_err(DynError::from)
+            })
+            .await;
+            driver.abort();
+            let _ = driver.await;
+            result?;
+        } else {
+            let target = upstream.addr;
+            tls.write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
+                .await?;
+            assert_ok(&timeout_step("TLS H1 bulk CONNECT", read_http_head(&mut tls)).await?)?;
+            assert_bulk_tunnel_echo(&mut tls).await?;
+        }
+        upstream.task.await??;
+        proxy.shutdown().await?;
+        remove_temp_dir(tmp)?;
+    }
     Ok(())
 }
 

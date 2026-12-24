@@ -11,10 +11,10 @@ use tokio::task::JoinHandle;
 
 use crate::DynError;
 use crate::e2e_test_support::{
-    SSH_BANNER, WS_PAYLOAD, assert_ok, connect_to_mitm_target, header_value, read_exact_bytes, read_http_head,
-    read_response, recv_channel, recv_connect_target, remove_temp_dir, start_forward_bypass_proxy, start_proxy,
-    start_tcp_banner_server, start_tcp_echo_server, start_tls_http_server, timeout_step, unique_temp_dir,
-    wait_for_proxy_traffic, write_test_ca,
+    BULK_TUNNEL_BYTES, SSH_BANNER, assert_bulk_tunnel_echo, assert_ok, connect_to_mitm_target, header_value,
+    read_exact_bytes, read_http_head, read_response, recv_channel, recv_connect_target, remove_temp_dir,
+    start_forward_bypass_proxy, start_proxy, start_tcp_banner_server, start_tcp_half_close_echo_server,
+    start_tls_http_server, timeout_step, unique_temp_dir, wait_for_proxy_traffic, write_test_ca,
 };
 
 // 目标端口 0 触发真实 TCP 连接失败；bind(0) 只会分配其他端口，避免释放端口后的抢占竞态。
@@ -232,7 +232,7 @@ async fn forward_bypass_http_to_unreachable_parent_is_server_error() -> Result<(
 
 #[tokio::test]
 async fn direct_connect_tunnel_counts_payload_bytes() -> Result<(), DynError> {
-    let upstream = start_tcp_echo_server().await?;
+    let upstream = start_tcp_half_close_echo_server().await?;
     let proxy = start_proxy(Vec::new()).await?;
     let target = format!("127.0.0.1:{}", upstream.addr.port());
 
@@ -241,11 +241,9 @@ async fn direct_connect_tunnel_counts_payload_bytes() -> Result<(), DynError> {
         .write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
         .await?;
     assert_ok(&timeout_step("direct CONNECT response", read_http_head(&mut stream)).await?)?;
-    stream.write_all(WS_PAYLOAD).await?;
-    let echoed = timeout_step("direct CONNECT echo", read_exact_bytes(&mut stream, WS_PAYLOAD.len())).await?;
-    assert_eq!(echoed, WS_PAYLOAD);
+    assert_bulk_tunnel_echo(&mut stream).await?;
 
-    let expected = (WS_PAYLOAD.len() * 2) as u64;
+    let expected = (BULK_TUNNEL_BYTES * 2) as u64;
     assert_eq!(wait_for_proxy_traffic(&target, "unknown", None, expected).await, expected);
 
     drop(stream);
@@ -256,7 +254,7 @@ async fn direct_connect_tunnel_counts_payload_bytes() -> Result<(), DynError> {
 
 #[tokio::test]
 async fn bypass_connect_tunnel_counts_handshake_and_payload_bytes() -> Result<(), DynError> {
-    let upstream = start_tcp_echo_server().await?;
+    let upstream = start_tcp_half_close_echo_server().await?;
     let mut parent = start_forward_bypass_proxy().await?;
     let parent_target = format!("127.0.0.1:{}", parent.addr.port());
     let proxy = start_proxy(vec!["--forward-bypass-url".to_owned(), format!("http://{parent_target}")]).await?;
@@ -267,13 +265,11 @@ async fn bypass_connect_tunnel_counts_handshake_and_payload_bytes() -> Result<()
         .write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
         .await?;
     assert_ok(&timeout_step("bypass CONNECT response", read_http_head(&mut stream)).await?)?;
-    stream.write_all(WS_PAYLOAD).await?;
-    let echoed = timeout_step("bypass CONNECT echo", read_exact_bytes(&mut stream, WS_PAYLOAD.len())).await?;
-    assert_eq!(echoed, WS_PAYLOAD);
+    assert_bulk_tunnel_echo(&mut stream).await?;
     assert_eq!(recv_connect_target(&mut parent).await?, target);
 
     let parent_request = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nX-Forwarded-For: 127.0.0.1\r\n\r\n");
-    let expected = (parent_request.len() + PARENT_CONNECT_OK.len() + WS_PAYLOAD.len() * 2) as u64;
+    let expected = (parent_request.len() + PARENT_CONNECT_OK.len() + BULK_TUNNEL_BYTES * 2) as u64;
     assert_eq!(wait_for_proxy_traffic(&parent_target, "unknown", Some(false), expected).await, expected);
 
     drop(stream);
@@ -433,6 +429,44 @@ async fn mitm_non_http_bypass_fallback_counts_only_tunnel_bytes() -> Result<(), 
     upstream.task.await??;
     parent.task.await??;
     proxy.shutdown().await?;
+    remove_temp_dir(temp_dir)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn mitm_non_http_fallback_replays_peek_and_moves_bulk_in_both_directions() -> Result<(), DynError> {
+    let temp_dir = unique_temp_dir("rust_http_proxy_mitm_raw_bulk")?;
+    let ca = write_test_ca(&temp_dir)?;
+    for via_parent in [false, true] {
+        let upstream = start_tcp_half_close_echo_server().await?;
+        let mut parent = if via_parent {
+            Some(start_forward_bypass_proxy().await?)
+        } else {
+            None
+        };
+        let extra = parent
+            .as_ref()
+            .map_or_else(Vec::new, |parent| vec!["--forward-bypass-url".into(), format!("http://{}", parent.addr)]);
+        let proxy = start_proxy(mitm_args(&ca.cert_path, &ca.key_path, extra)).await?;
+        let target = format!("localhost:{}", upstream.addr.port());
+        let mut stream = TcpStream::connect(("127.0.0.1", proxy.port)).await?;
+        stream
+            .write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
+            .await?;
+        assert_ok(&timeout_step("MITM bulk CONNECT response", read_http_head(&mut stream)).await?)?;
+        assert_bulk_tunnel_echo(&mut stream).await?;
+        let expected = (BULK_TUNNEL_BYTES * 2) as u64;
+        if let Some(mut parent) = parent.take() {
+            assert_eq!(recv_connect_target(&mut parent).await?, target);
+            let endpoint = parent.addr.to_string();
+            assert_eq!(wait_for_proxy_traffic(&endpoint, "unknown", Some(false), expected).await, expected);
+            parent.task.await??;
+        } else {
+            assert_eq!(wait_for_proxy_traffic(&target, "unknown", None, expected).await, expected);
+        }
+        upstream.task.await??;
+        proxy.shutdown().await?;
+    }
     remove_temp_dir(temp_dir)?;
     Ok(())
 }
